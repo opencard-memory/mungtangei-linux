@@ -1,0 +1,8 @@
+[Sound Theme]
+Name=Mungtaengi
+Comment=Mungtaengi Linux Sound Theme
+Inherits=freedesktop
+Directories=stereo
+
+[stereo]
+OutputProfile=stereo
