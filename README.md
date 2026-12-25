@@ -1,5 +1,94 @@
-# Welcome to GitHub Desktop!
+# 뭉탱이 리눅스 (Mungtaengi Linux)
 
-This is your README. READMEs are where you can communicate what your project is and how to use it.
+Debian Stable + XFCE4 기반 커스텀 라이브 ISO 빌드 스크립트 모음입니다. (v0.2 Beta)
+부팅(GRUB)부터 Plymouth 스플래시, LightDM 로그인 화면, XFCE 데스크톱, 터미널·알림·사운드까지
+"뭉탱이로 있다가 유링게슝 아니그냥~" 감성의 밈 OS로 꾸며집니다.
 
-Write your name on line 6, save it, and then head back to GitHub Desktop.
+## 구성
+- `build.sh`: `debootstrap` + `chroot` + SquashFS/GRUB(BIOS·UEFI) ISO 빌드
+  - 그래픽 GRUB 메뉴(gfxterm) + 부팅 스플래시 이미지 + 한글 메뉴 폰트(Noto Sans CJK KR에서 메뉴 글자만 추출)
+  - 뭉탱이 팔레트(다크 퍼플 배경 + 연보라 선택 하이라이트)
+- `chroot-setup.sh`: XFCE4, 테마/별칭, 웹앱, 안내 문구, Plymouth 부트 테마, 사운드 테마,
+  한글 입력기(fcitx5), 자동 로그인, 알림 훅, OOBE 연동
+- `assets/logo.txt`: `fastfetch`용 ASCII 로고
+- `assets/mungtaengi-oobe.py`: 초기 설정 마법사(BGM/지역/언어 → 시간대 반영)
+
+## 빌드
+```bash
+sudo ./build.sh
+# 결과물: ./mungtaengi-linux-amd64.iso
+```
+호스트에 `debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common mtools dosfstools python3`가 필요합니다(스크립트가 apt로 설치).
+`assets/`의 외부 미디어(배경화면·Plymouth 프레임·사운드·클립)는 저장소에 없으므로(BYOA) 직접 준비해 넣으면 빌드 시 자동 반영됩니다.
+
+## 밈 OS 구성
+
+### 부팅 화면
+- **GRUB 메뉴 4종**
+  1. `Mungtaengi Linux Live (뭉탱이로 있다가 유링게슝 아니그냥~)` — 기본 부팅
+  2. `Omega Kane Mode (오메가 케인 각성 모드 - 성능 우선)`
+  3. `Safe Mode (할아방탱이 보호 모드 - nomodeset)`
+  4. `Diagnostic Mode (잠시 소란이 있었어요 - 점검 모드)`
+- **Plymouth**: `assets/plymouth/frame_*.png` 16프레임 애니메이션 + "마하 9 속도로 부팅 중..." 텍스트
+- **LightDM**: 자동 로그인(`kane`, XFCE 세션), 배경 인사말 "케인인님 한판 해요!", 아바타(`face.png`)
+
+### 데스크톱 (XFCE4)
+- 팔레트: 다크 퍼플 `#1A1426`/`#14101D`, 전경 `#EAE4F2`, 연보라 `#C8B6E2`, 장풍 시안 `#00D2CD`,
+  녹즙 `#1E6F00`, 뭉탱이 블루 `#768CE1`, 경고 `#FF4D6D`
+- GTK 테마 `Adwaita-dark`, 상단 패널 반투명 다크 퍼플, 바탕화면 자동 적용(모니터 이름별)
+- 로그인 인사 알림(notify-send) + 디스크 용량 경고
+- 한글 입력기: fcitx5 + hangul 자동 시작, 기본 입력 방식 hangul (`Ctrl+Space` 전환)
+
+### 터미널
+- 오타 리액션(`command_not_found_handle`) 5종 랜덤
+- alias: `겨울배`, `가을게`, `뭉탱이`(fastfetch), `묶음`(tar -czvf), `오메가케인`(sudo -i),
+  `정품맞아`(apt-cache policy), `파악다했다`(종료), `비밀경제`(btop), `조용`(음소거 토글),
+  `광고뿅`(clear), `안죄송해`, `한판해요`, `조이고`
+- `jok-check`: 노랑맨 / 빨개맨 랜덤 컨디션 알림
+- `apt` 래퍼: 케인인님 말투 멘트, `badpass_message`: "죄송합니다! 다시 한 번만 봐주십쇼!"
+
+### 앱 리네이밍
+| 패키지 | 표시 이름 |
+|---|---|
+| vlc | 영도 감상실 |
+| mousepad | 법회 판결문 작성기 |
+| btop | 비밀경제 상황판 |
+| retroarch | 정인오락실 아카이브 |
+| klavaro / tuxtype / typespeed | 노량진 타자 훈련소 |
+| firefox-esr | 코무위키 & 치지직 (기본 북마크 포함) |
+| Fightcade 런처 | KOF 노인전 경기장 |
+| 기본 웹앱 | 조이고뉴스, 조이고뉴스 2, JEGA TV |
+
+### 사운드·알림
+- 사운드 테마 `/usr/share/sounds/mungtaengi/` (Ogg Vorbis `.oga` 44.1 kHz, `Inherits=freedesktop`)
+  - `desktop-login` ← 웰!컴투더뭉!탱이월드 / `desktop-logout` ← 빠이빠이야 / `dialog-error` ← ㅇㅇㄱㄴ
+  - `dialog-warning` ← 어어 어! / `message-new-instant` ← 띠용 / `device-added` ← 춘잣
+  - `device-removed` ← 뿌웅 / `trash-empty` ← 자서뭉탁씹니닥 / `dialog-information` ← 오옹나이스
+  - `audio-volume-change` ← 언!
+- `libcanberra` + `xfconf-query`(`/Net/SoundThemeName=mungtaengi`, 이벤트음 켬), GSettings 기본값 오버라이드
+- 로그인 사운드(`login.wav`, 44.1 kHz) 1회 재생, NetworkManager 연결/해제 알림("동인천역 도착" / "도망가지마! 맞서 싸워!"), apt 완료 알림("오옹 나이스!")
+- 초기 설정 마법사: `setup-bgm.oga` BGM + 지역 "일본 (모국 / 日本)" + 언어 "한국어 / 코언어", 선택 지역을 시간대에 반영
+
+## v0.2 Beta 수정 내역
+- GRUB 메뉴가 텍스트 모드로 뜨고 한글이 `????`로 깨지던 문제 → gfxterm + 배경 이미지 + 한글 폰트 + 팔레트 색상
+- Plymouth 미설치로 부팅 중 검은 화면만 나오던 문제 → Plymouth 설치, 무빙맨 테마·"마하 9 속도로 부팅 중..." 적용 및 initramfs 갱신
+- lightdm 자동 로그인이 없어 매번 kane/kane을 입력해야 하던 문제 → 자동 로그인 + 인사말 배경 + 아바타
+- fcitx5가 자동 시작되지 않고 입력기 환경변수가 셸(bash)에만 있던 문제 → autostart 등록 + `/etc/environment` + 기본 프로필(hangul)
+- OOBE 자동 실행 .desktop의 `sh -c '...'` 따옴표 문제 → 래퍼 스크립트(`mungtaengi-oobe-session`)로 교체
+- 앱 이름 변경 시 `firefox-esr`의 `&`가 sed 치환 문자열로 먹혀 이름이 깨지던 문제 → awk로 교체
+- OOBE: BGM(mpv) 실행 실패 시 앱이 죽던 문제, 저장 실패 예외 처리, 지역 선택을 시간대에 반영(sudo 헬퍼)
+- 사운드 테마·BGM·로그인 사운드가 192 kHz로 인코딩돼 있던 문제 → 44.1 kHz로 재인코딩, 앞뒤 무음 제거·피크 정규화
+- 사운드 테마·배경화면·아바타·미디어/클립이 설치되지 않던 문제 → 설치 및 XFCE 세션에서 사운드 테마/배경/패널 자동 적용
+- 로그인 사운드가 `play`(sox)에만 의존해 PipeWire 초기화 전 실패하던 문제 → `paplay` 대기 후 재생, 폴백 sox
+- 누락된 밈 OS 요소 보강: alias 4종, 오타 리액션 1종, 환영 문구 1종, KOF 노인전 경기장·추가 앱 리네이밍,
+  파이어폭스 기본 북마크, 네트워크/업데이트/디스크 알림 문구
+- 시스템 트레이 네트워크 설정 앱(`network-manager-gnome`)과 다크 GTK 테마(`gnome-themes-extra`) 누락 → 추가
+- build.sh: INT/TERM 트랩이 종료하지 않던 문제, 커널/initrd 다중 매치 복사 문제, mksquashfs `-noappend -no-xattrs`·`-Xbcj x86` 정리
+
+## 주의사항 (BYOA)
+외부 방송 클립, 음성, 이미지, 빌드된 `.iso`는 저장소에 포함하지 않습니다. 로컬에서 직접 준비해 `assets/`에 배치한 뒤 빌드하세요.
+(`assets/plymouth/`, `assets/sound-theme/`, `assets/media/`, `assets/raw_kane/`, `assets/*.png|*.wav|*.oga`, `mungtaengi-build/`, `*.iso`는 `.gitignore` 대상)
+
+커뮤니티에서 금지된 밈과 저작권 차단 소재는 스크립트·문구·에셋 어디에도 넣지 않습니다.
+
+빌드된 ISO는 GitHub Releases에서 내려받을 수 있습니다.

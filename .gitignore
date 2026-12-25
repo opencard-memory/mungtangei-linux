@@ -1,0 +1,13 @@
+mungtaengi-build/
+*.iso
+assets/raw/
+assets/raw_kane/
+assets/media/
+assets/sound-theme/
+assets/plymouth/
+assets/*.png
+assets/*.wav
+assets/*.oga
+assets/*.mp4
+!assets/logo.txt
+!assets/mungtaengi-oobe.py
