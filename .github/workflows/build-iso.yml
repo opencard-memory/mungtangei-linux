@@ -1,0 +1,85 @@
+name: Build Mungtaengi Linux ISO
+
+on:
+  # Actions 탭에서 수동 실행: ISO 빌드 + artifact 업로드
+  workflow_dispatch:
+  # v* 태그 푸시: ISO 빌드 + artifact 업로드 + GitHub Release에 ISO·체크섬 첨부
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-iso-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space (Ubuntu runner)
+        run: |
+          echo "== Disk usage before =="
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell \
+            /usr/share/swift \
+            /usr/lib/jvm \
+            /usr/local/.ghcup \
+            /usr/local/lib/node_modules \
+            /opt/microsoft \
+            /usr/local/share/chromium \
+            /opt/google \
+            /usr/local/share/edge \
+            /usr/share/chrome 2>/dev/null || true
+          sudo apt-get purge -y --auto-remove '^azure-.*' '^google-.*' '^php.*' '^mongodb-.*' '^mysql-.*' 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          echo "== Disk usage after =="
+          df -h /
+
+      - name: Syntax check
+        run: |
+          bash -n build.sh chroot-setup.sh
+          python3 -m py_compile assets/mungtaengi-oobe.py
+          echo "Syntax OK"
+
+      - name: Build ISO
+        run: |
+          set -euo pipefail
+          sudo ./build.sh
+          ls -lh mungtaengi-linux-amd64.iso
+          sha256sum mungtaengi-linux-amd64.iso | tee mungtaengi-linux-amd64.iso.sha256
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mungtaengi-linux-amd64-iso
+          path: |
+            mungtaengi-linux-amd64.iso
+            mungtaengi-linux-amd64.iso.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Create GitHub Release and upload ISO (tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            mungtaengi-linux-amd64.iso
+            mungtaengi-linux-amd64.iso.sha256
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') || contains(github.ref_name, 'rc') }}
