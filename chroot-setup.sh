@@ -61,9 +61,15 @@ apt-get install -y --no-install-recommends \
     sox \
     libsox-fmt-all
 
-echo "[*] 로케일(한국어) 및 타임존(Asia/Seoul) 설정"
-sed -i 's/# ko_KR.UTF-8 UTF-8/ko_KR.UTF-8 UTF-8/' /etc/locale.gen
-sed -i 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+echo "[*] 로케일(한국어·영어·일본어) 및 타임존(Asia/Seoul) 설정"
+# OOBE에서 고를 수 있는 로케일을 모두 생성해 둔다 (ko_KR.UTF-8 / en_US.UTF-8 / ja_JP.UTF-8)
+for LOC in ko_KR.UTF-8 en_US.UTF-8 ja_JP.UTF-8; do
+    if grep -qE "^#[[:space:]]*${LOC}[[:space:]]" /etc/locale.gen; then
+        sed -i -E "s/^#[[:space:]]*(${LOC}[[:space:]].*)$/\\1/" /etc/locale.gen
+    elif ! grep -qE "^${LOC}[[:space:]]" /etc/locale.gen; then
+        echo "${LOC} UTF-8" >> /etc/locale.gen
+    fi
+done
 locale-gen
 update-locale LANG=ko_KR.UTF-8
 ln -sf /usr/share/zoneinfo/Asia/Seoul /etc/localtime
@@ -142,21 +148,105 @@ echo "[*] sudo 커스텀"
 cat << 'SUDO_EOF' > /etc/sudoers.d/mungtaengi
 Defaults badpass_message="죄송합니다! 다시 한 번만 봐주십쇼!"
 kane ALL=(root) NOPASSWD: /usr/local/bin/mungtaengi-set-region
+kane ALL=(root) NOPASSWD: /usr/local/bin/mungtaengi-set-locale
 SUDO_EOF
 chmod 440 /etc/sudoers.d/mungtaengi
 
 echo "[*] 지역(타임존) 적용 헬퍼 (OOBE에서 사용)"
 cat << 'REGION_EOF' > /usr/local/bin/mungtaengi-set-region
 #!/usr/bin/env bash
+# 사용법: mungtaengi-set-region <지역 이름>
+# 성공하면 0, 실패하면 0 이 아닌 코드로 종료한다 (OOBE가 반환 코드를 확인함)
 set -euo pipefail
-case "${1:-}" in
-    *일본*|*日本*|*Japan*) TZ_NAME="Asia/Tokyo" ;;
-    *) TZ_NAME="Asia/Seoul" ;;
+region="${1:-}"
+case "${region}" in
+    *일본*|*日本*|*Japan*|*Tokyo*|Asia/Tokyo) TZ_NAME="Asia/Tokyo" ;;
+    *대한민국*|*Korea*|*서울*|*Seoul*|*은평*|*Eunpyeong*|Asia/Seoul) TZ_NAME="Asia/Seoul" ;;
+    *) echo "알 수 없는 지역입니다: ${region}" >&2; exit 2 ;;
 esac
+if [[ ! -f "/usr/share/zoneinfo/${TZ_NAME}" ]]; then
+    echo "시간대 데이터가 없습니다: /usr/share/zoneinfo/${TZ_NAME}" >&2
+    exit 3
+fi
+# timedatectl 우선 시도(실패해도 아래 직접 설정으로 폴백)
+if command -v timedatectl >/dev/null 2>&1; then
+    timedatectl set-timezone "${TZ_NAME}" >/dev/null 2>&1 || true
+fi
 ln -sf "/usr/share/zoneinfo/${TZ_NAME}" /etc/localtime
 echo "${TZ_NAME}" > /etc/timezone
+# 결과 검증 — 실패면 완료로 처리하지 않는다
+if [[ "$(cat /etc/timezone 2>/dev/null || true)" != "${TZ_NAME}" ]] || \
+   [[ "$(readlink -f /etc/localtime 2>/dev/null || true)" != "/usr/share/zoneinfo/${TZ_NAME}" ]]; then
+    echo "시간대 설정 검증에 실패했습니다: ${TZ_NAME}" >&2
+    exit 4
+fi
+echo "${TZ_NAME}"
 REGION_EOF
 chmod +x /usr/local/bin/mungtaengi-set-region
+
+echo "[*] 언어(로케일) 적용 헬퍼 (OOBE에서 사용)"
+cat << 'LOCALE_EOF' > /usr/local/bin/mungtaengi-set-locale
+#!/usr/bin/env bash
+# 사용법: mungtaengi-set-locale <ko|koeo|en|ja|ko_KR.UTF-8|en_US.UTF-8|ja_JP.UTF-8>
+# 시스템 기본 로케일(/etc/default/locale)과 로그인 세션 로케일(~/.xprofile,
+# ~/.config/environment.d)을 실제로 적용한다. 실패하면 0 이 아닌 코드로 종료.
+set -euo pipefail
+raw="${1:-}"
+case "${raw}" in
+    ko|koeo|ko_KR|ko_KR.UTF-8|ko_KR.utf8|ko_KR.utf-8) LOCALE_NAME="ko_KR.UTF-8" ;;
+    en|en_US|en_US.UTF-8|en_US.utf8|en_US.utf-8) LOCALE_NAME="en_US.UTF-8" ;;
+    ja|ja_JP|ja_JP.UTF-8|ja_JP.utf8|ja_JP.utf-8) LOCALE_NAME="ja_JP.UTF-8" ;;
+    *) echo "알 수 없는 언어 코드입니다: ${raw}" >&2; exit 2 ;;
+esac
+
+# 1) locale.gen 에 해당 로케일을 활성화하고, 아직 없으면 생성
+if [[ -f /etc/locale.gen ]]; then
+    if grep -qE "^#[[:space:]]*${LOCALE_NAME}[[:space:]]" /etc/locale.gen; then
+        sed -i -E "s/^#[[:space:]]*(${LOCALE_NAME}[[:space:]].*)$/\\1/" /etc/locale.gen
+    elif ! grep -qE "^${LOCALE_NAME}[[:space:]]" /etc/locale.gen; then
+        echo "${LOCALE_NAME} UTF-8" >> /etc/locale.gen
+    fi
+fi
+if ! locale -a 2>/dev/null | tr 'A-Z' 'a-z' | grep -qx "$(echo "${LOCALE_NAME}" | tr 'A-Z' 'a-z' | sed 's/-//g')"; then
+    locale-gen "${LOCALE_NAME}" >/dev/null
+fi
+if ! locale -a 2>/dev/null | tr 'A-Z' 'a-z' | grep -qx "$(echo "${LOCALE_NAME}" | tr 'A-Z' 'a-z' | sed 's/-//g')"; then
+    echo "로케일 생성에 실패했습니다: ${LOCALE_NAME}" >&2
+    exit 3
+fi
+
+# 2) 시스템 기본 로케일 (다음 로그인부터 PAM 세션 전체에 적용)
+update-locale LANG="${LOCALE_NAME}"
+if ! grep -qE "^LANG=${LOCALE_NAME}$" /etc/default/locale 2>/dev/null; then
+    echo "기본 로케일 저장에 실패했습니다: ${LOCALE_NAME}" >&2
+    exit 4
+fi
+
+# 3) 로그인 세션 로케일 파일 적용 (대상 사용자: sudo 호출자, 없으면 kane)
+TARGET_USER="${SUDO_USER:-}"
+if [[ -z "${TARGET_USER}" || "${TARGET_USER}" == "root" ]]; then
+    TARGET_USER="kane"
+fi
+TARGET_HOME="$(getent passwd "${TARGET_USER}" | cut -d: -f6 || true)"
+if [[ -n "${TARGET_HOME}" && -d "${TARGET_HOME}" ]]; then
+    XPROFILE="${TARGET_HOME}/.xprofile"
+    touch "${XPROFILE}"
+    # 기존에 헬퍼가 넣은 줄은 지우고 다시 넣는다
+    sed -i '/^# >>> mungtaengi-locale >>>$/,/^# <<< mungtaengi-locale <<<$/d' "${XPROFILE}"
+    {
+        echo '# >>> mungtaengi-locale >>>'
+        echo "export LANG=${LOCALE_NAME}"
+        echo '# <<< mungtaengi-locale <<<'
+    } >> "${XPROFILE}"
+    chown "${TARGET_USER}:" "${XPROFILE}" 2>/dev/null || true
+    mkdir -p "${TARGET_HOME}/.config/environment.d"
+    printf 'LANG=%s\n' "${LOCALE_NAME}" > "${TARGET_HOME}/.config/environment.d/50-mungtaengi-locale.conf"
+    chown -R "${TARGET_USER}:" "${TARGET_HOME}/.config/environment.d" 2>/dev/null || true
+fi
+
+echo "${LOCALE_NAME}"
+LOCALE_EOF
+chmod +x /usr/local/bin/mungtaengi-set-locale
 
 echo "[*] RVELO ASCII 로고 배치"
 mkdir -p /etc/mungtaengi

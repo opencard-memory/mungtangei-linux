@@ -1,13 +1,18 @@
+# 빌드 산출물 (저장소에 올리지 않음)
 mungtaengi-build/
 *.iso
+*.part*
+work/
+chroot/
+build/
+
+# 백업/압축 파일
+*-backup*
+*.tar.gz
+
+# Python 캐시
+__pycache__/
+*.pyc
+
+# 가공 전 원본 소스(모노 녹음 등)만 제외 — 빌드에 쓰는 미디어 에셋은 모두 포함
 assets/raw/
-assets/raw_kane/
-assets/media/
-assets/sound-theme/
-assets/plymouth/
-assets/*.png
-assets/*.wav
-assets/*.oga
-assets/*.mp4
-!assets/logo.txt
-!assets/mungtaengi-oobe.py

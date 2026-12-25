@@ -9,9 +9,14 @@ Debian Stable + XFCE4 기반 커스텀 라이브 ISO 빌드 스크립트 모음�
   - 그래픽 GRUB 메뉴(gfxterm) + 부팅 스플래시 이미지 + 한글 메뉴 폰트(Noto Sans CJK KR에서 메뉴 글자만 추출)
   - 뭉탱이 팔레트(다크 퍼플 배경 + 연보라 선택 하이라이트)
 - `chroot-setup.sh`: XFCE4, 테마/별칭, 웹앱, 안내 문구, Plymouth 부트 테마, 사운드 테마,
-  한글 입력기(fcitx5), 자동 로그인, 알림 훅, OOBE 연동
+  한글 입력기(fcitx5), 자동 로그인, 알림 훅, OOBE 연동, 로케일·시간대 적용 헬퍼(`mungtaengi-set-locale`, `mungtaengi-set-region`)
 - `assets/logo.txt`: `fastfetch`용 ASCII 로고
-- `assets/mungtaengi-oobe.py`: 초기 설정 마법사(BGM/지역/언어 → 시간대 반영)
+- `assets/mungtaengi-oobe.py`: 초기 설정 마법사(BGM/지역/언어 → 시간대·로케일 반영)
+- `assets/` 미디어 에셋(저장소에 포함 — 바로 빌드 가능):
+  - `boot-splash.png`(GRUB 배경), `wallpaper.png`·`lightdm-greeting.png`·`face.png`(데스크톱·로그인 화면)
+  - `plymouth/`(부팅 애니메이션 16프레임 + `mach9.png`), `sound-theme/`(이벤트 사운드 10종)
+  - `login.wav`, `setup-bgm.oga`(OOBE BGM), `media/`(배경화면·GIF 클립), `raw_kane/`(방음부스 클립)
+- `.github/workflows/build-iso.yml`: GitHub Actions ISO 자동 빌드 워크플로우
 
 ## 빌드
 ```bash
@@ -19,7 +24,13 @@ sudo ./build.sh
 # 결과물: ./mungtaengi-linux-amd64.iso
 ```
 호스트에 `debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common mtools dosfstools python3`가 필요합니다(스크립트가 apt로 설치).
-`assets/`의 외부 미디어(배경화면·Plymouth 프레임·사운드·클립)는 저장소에 없으므로(BYOA) 직접 준비해 넣으면 빌드 시 자동 반영됩니다.
+배경화면·Plymouth 프레임·사운드 테마·BGM·클립까지 `assets/`에 모두 저장소와 함께 들어 있어 별도 에셋 준비 없이 바로 빌드할 수 있습니다.
+
+### GitHub Actions 자동 빌드
+`.github/workflows/build-iso.yml`이 준비되어 있습니다(`ubuntu-24.04` 러너).
+- **수동 실행**: Actions 탭의 `Build Mungtaengi Linux ISO` → `Run workflow`(`workflow_dispatch`)
+- **태그 빌드**: `git tag v0.2.1 && git push origin v0.2.1`처럼 `v*` 태그를 푸시하면 ISO를 빌드해 GitHub Release에 `mungtaengi-linux-amd64.iso`와 SHA-256 체크섬 파일을 자동 업로드합니다.
+- 빌드를 마치면 실행 방법과 관계없이 ISO·체크섬이 Actions artifact(`mungtaengi-linux-amd64-iso`)로도 업로드됩니다.
 
 ## 밈 OS 구성
 
@@ -84,10 +95,14 @@ sudo ./build.sh
   파이어폭스 기본 북마크, 네트워크/업데이트/디스크 알림 문구
 - 시스템 트레이 네트워크 설정 앱(`network-manager-gnome`)과 다크 GTK 테마(`gnome-themes-extra`) 누락 → 추가
 - build.sh: INT/TERM 트랩이 종료하지 않던 문제, 커널/initrd 다중 매치 복사 문제, mksquashfs `-noappend -no-xattrs`·`-Xbcj x86` 정리
+- OOBE 언어 선택이 안내 문구만 바꾸고 시스템 로케일은 그대로이던 문제 → `mungtaengi-set-locale` 헬퍼로 `/etc/default/locale`·`~/.xprofile`·`~/.config/environment.d`에 실제 적용, `locale.gen`에 `ko_KR.UTF-8`·`en_US.UTF-8`·`ja_JP.UTF-8` 생성
+- OOBE 시간대·로케일 적용이 실패해도 완료 마커를 먼저 저장하던 문제 → 두 헬퍼의 반환 코드를 확인하고, 실패하면 완료 마커를 남기지 않고 오류 안내(다음 로그인 때 재시도)
+- 미디어 에셋을 저장소에 모두 포함(에셋 포함 바로 빌드 가능) + GitHub Actions ISO 빌드 워크플로우 추가
 
-## 주의사항 (BYOA)
-외부 방송 클립, 음성, 이미지, 빌드된 `.iso`는 저장소에 포함하지 않습니다. 로컬에서 직접 준비해 `assets/`에 배치한 뒤 빌드하세요.
-(`assets/plymouth/`, `assets/sound-theme/`, `assets/media/`, `assets/raw_kane/`, `assets/*.png|*.wav|*.oga`, `mungtaengi-build/`, `*.iso`는 `.gitignore` 대상)
+## 주의사항
+- 미디어 에셋은 저장소에 포함되어 있어 clone 후 바로 빌드할 수 있습니다.
+- 빌드 산출물(`*.iso`, `mungtaengi-build/`, `*.part*`)과 백업/압축 파일(`*-backup*`, `*.tar.gz`)은 `.gitignore`로 저장소에 올리지 않습니다.
+- `assets/raw/`는 가공 전 원본 소스 전용 자리로 비워 두었습니다(`.gitignore` 대상).
 
 커뮤니티에서 금지된 밈과 저작권 차단 소재는 스크립트·문구·에셋 어디에도 넣지 않습니다.
 
