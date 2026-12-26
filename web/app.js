@@ -155,9 +155,30 @@
     copyText(btn.getAttribute("data-copy") || "", btn);
   });
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", loadRepo);
-  } else {
+  function startGlyphCycle() {
+    var glyphs = document.querySelectorAll(".logo, .glyph");
+    if (!glyphs.length) return;
+    var letters = ["ㅁ", "ㅌ", "ㅇ"];
+    var i = 0;
+    function showGlyph() {
+      for (var j = 0; j < glyphs.length; j++) glyphs[j].textContent = letters[i];
+    }
+    showGlyph();
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    window.setInterval(function () {
+      i = (i + 1) % letters.length;
+      showGlyph();
+    }, 1000);
+  }
+
+  function init() {
+    startGlyphCycle();
     loadRepo();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
   }
 })();
