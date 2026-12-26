@@ -807,6 +807,56 @@ make_webapp "jegatv"     "JEGA TV"      "https://jegatv.joygonews.uk"  "video-di
 chown -R kane:kane /home/kane/Desktop
 chmod +x /home/kane/Desktop/*.desktop /etc/skel/Desktop/*.desktop
 
+echo "[*] 뭉탱이 APT 저장소(apt.opencard.uk) · 키링 · 뭉탱이 업데이터 설치"
+# assets/apt/ 오버레이: GPG 공개키 + DEB822 소스 + 업데이터 GUI(python3-tk Tkinter)
+if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mungtaengi.sources ]]; then
+    install -d -m 755 /usr/share/keyrings /etc/apt/sources.list.d /etc/skel/Desktop
+    install -m 644 /tmp/assets/apt/mungtaengi-archive-keyring.gpg /usr/share/keyrings/mungtaengi-archive-keyring.gpg
+    if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.asc ]]; then
+        install -m 644 /tmp/assets/apt/mungtaengi-archive-keyring.asc /usr/share/keyrings/mungtaengi-archive-keyring.asc
+    fi
+    install -m 644 /tmp/assets/apt/mungtaengi.sources /etc/apt/sources.list.d/mungtaengi.sources
+
+    # pkexec 가 데스크톱에서 실제로 인증 창을 띄울 수 있게 polkitd + lxpolkit(인증 에이전트) 준비
+    apt-get install -y --no-install-recommends pkexec polkitd lxpolkit || true
+
+    # 공식 저장소(apt.opencard.uk)에서 서명 검증을 거쳐 패키지로 설치 (성공하면 dpkg 등록됨)
+    MUNGTAENGI_APT_OK=0
+    echo "  · apt.opencard.uk 저장소로 mungtaengi-archive-keyring · mungtaengi-release · mungtaengi-updater 설치 시도"
+    if apt-get update -qq \
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/mungtaengi.sources \
+            -o Dir::Etc::sourceparts=- \
+            -o APT::Get::List-Cleanup=0 && \
+       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            mungtaengi-archive-keyring mungtaengi-release mungtaengi-updater; then
+        MUNGTAENGI_APT_OK=1
+    fi
+
+    # 저장소에 못 닿는 빌드 환경에서도 동일 파일을 오버레이로 보장 (오프라인 폴백)
+    if [[ "${MUNGTAENGI_APT_OK}" -ne 1 ]]; then
+        echo "  [!] apt.opencard.uk 설치 실패 → 로컬 오버레이로 계속"
+        [[ -f /tmp/assets/apt/mungtaengi-updater ]] && install -D -m 755 /tmp/assets/apt/mungtaengi-updater /usr/bin/mungtaengi-updater
+        [[ -f /tmp/assets/apt/apply-updates.sh ]] && install -D -m 755 /tmp/assets/apt/apply-updates.sh /usr/lib/mungtaengi-updater/apply-updates.sh
+        [[ -f /tmp/assets/apt/mungtaengi-updater.desktop ]] && install -D -m 644 /tmp/assets/apt/mungtaengi-updater.desktop /usr/share/applications/mungtaengi-updater.desktop
+        [[ -f /tmp/assets/apt/mungtaengi-updater.svg ]] && install -D -m 644 /tmp/assets/apt/mungtaengi-updater.svg /usr/share/icons/hicolor/scalable/apps/mungtaengi-updater.svg
+    fi
+
+    # 앱 메뉴: 시스템 > 뭉탱이 업데이터 (+ 바탕화면 바로가기)
+    if [[ -f /usr/share/applications/mungtaengi-updater.desktop ]]; then
+        mkdir -p /etc/skel/Desktop /home/kane/Desktop
+        cp -f /usr/share/applications/mungtaengi-updater.desktop /etc/skel/Desktop/
+        cp -f /usr/share/applications/mungtaengi-updater.desktop /home/kane/Desktop/
+        chmod +x /etc/skel/Desktop/mungtaengi-updater.desktop /home/kane/Desktop/mungtaengi-updater.desktop
+    fi
+    if [[ -f /usr/share/icons/hicolor/scalable/apps/mungtaengi-updater.svg ]] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    chown -R kane:kane /home/kane/Desktop 2>/dev/null || true
+fi
+
 echo "[*] 미디어/사운드 클립 배치 (겨울배창고, 방음부스)"
 if [[ -d /tmp/assets/media ]]; then
     cp -f /tmp/assets/media/* /home/kane/겨울배창고/ 2>/dev/null || true

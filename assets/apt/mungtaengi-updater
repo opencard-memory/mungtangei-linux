@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""뭉탱이 업데이터 (Mungtaengi Updater) — 뭉탱이 리눅스 공식 업데이트 센터.
+
+apt.opencard.uk (뭉탱이 리눅스 APT 저장소)의 패키지 변경사항을 확인하고,
+pkexec 로 `apt-get update && apt-get upgrade` 를 실행하며 진행 로그를 보여 준다.
+
+  mungtaengi-updater            GUI 실행
+  mungtaengi-updater --check    터미널에서 변경사항만 확인 (GUI 없이)
+  mungtaengi-updater --version  버전 출력
+"""
+
+import gzip
+import os
+import queue
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+__version__ = "1.0.0"
+
+APP_NAME = "뭉탱이 업데이터"
+REPO_HOST = "apt.opencard.uk"
+REPO_BASE = os.environ.get("MUNGTAENGI_APT_URL", "https://" + REPO_HOST).rstrip("/")
+SUITE = "stable"
+INDEX_URL_GZ = "{0}/dists/{1}/main/binary-amd64/Packages.gz".format(REPO_BASE, SUITE)
+INDEX_URL_PLAIN = "{0}/dists/{1}/main/binary-amd64/Packages".format(REPO_BASE, SUITE)
+INRELEASE_URL = "{0}/dists/{1}/InRelease".format(REPO_BASE, SUITE)
+HELPER = "/usr/lib/mungtaengi-updater/apply-updates.sh"
+USER_AGENT = "mungtaengi-updater/{0} (Mungtaengi Linux)".format(__version__)
+
+KST = timezone(timedelta(hours=9))
+HTTP_TIMEOUT = 15
+
+# 뭉탱이 팔레트 (연보라 RVELO · 녹즙 · 장풍 시안 · 다크 퍼플)
+BG = "#1A1426"
+BG_DARK = "#14101D"
+BG_PANEL = "#241B36"
+FG = "#EAE4F2"
+LILAC = "#C8B6E2"
+CYAN = "#00D2CD"
+GREEN = "#2E9F00"
+GREEN_JUICE = "#1E6F00"
+YELLOW = "#FFD166"
+RED = "#FF4D6D"
+PINK = "#FF8FAB"
+
+MEMES_DONE = [
+    "오옹 나이스! 패키지 정비가 완료되었습니다. 정품 맞아~",
+    "오옹 나이스! 업데이트 끝났다. 케인조이고!",
+    "정품 맞아~ 최신 상태 갱신 완료!",
+    "한판 해요! 업데이트 한판 끝!",
+    "뭉탱이로 있다가 유링게슝 아니그냥~ 업데이트 완료!",
+]
+MEMES_IDLE = [
+    "정품 맞아~",
+    "파악다했다! 근데 아직 안 끝났다 ㅋㅋ",
+    "케인조이고!",
+    "안죄송해 임마! 이미 최신이다.",
+]
+
+
+# --------------------------------------------------------------------------
+# 순수 함수 (GUI 없이 테스트 가능)
+# --------------------------------------------------------------------------
+def http_get(url, timeout=HTTP_TIMEOUT):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read()
+        if getattr(resp, "status", 200) != 200:
+            raise RuntimeError("HTTP {0} ({1})".format(resp.status, url))
+        return data
+
+
+def parse_inrelease(text):
+    """InRelease(클리어사인)에서 헤더 필드를 읽는다."""
+    info = {"signed": False, "fields": {}}
+    if "-----BEGIN PGP SIGNED MESSAGE-----" in text:
+        info["signed"] = True
+        head = text.split("-----BEGIN PGP SIGNED MESSAGE-----", 1)[1]
+        head = head.split("-----BEGIN PGP SIGNATURE-----", 1)[0]
+        lines = [ln for ln in head.splitlines() if ln.strip() and not ln.startswith("Hash:")]
+        key = None
+        for ln in lines:
+            if ln[:1] in (" ", "\t") and key:
+                info["fields"][key] += " " + ln.strip()
+            elif ":" in ln:
+                k, v = ln.split(":", 1)
+                key = k.strip()
+                info["fields"][key] = v.strip()
+    else:
+        for ln in text.splitlines():
+            if not ln.strip():
+                break
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                info["fields"][k.strip()] = v.strip()
+    return info
+
+
+def parse_packages(text):
+    """Packages 인덱스 텍스트를 패키지 dict 목록으로 바꾼다."""
+    result = []
+    for block in text.replace("\r\n", "\n").split("\n\n"):
+        if not block.strip():
+            continue
+        stanza = {}
+        key = None
+        for ln in block.splitlines():
+            if ln[:1] in (" ", "\t") and key:
+                stanza[key] += "\n" + ln.strip()
+            elif ":" in ln:
+                k, v = ln.split(":", 1)
+                key = k.strip()
+                stanza[key] = v.strip()
+        if stanza.get("Package"):
+            result.append(stanza)
+    return result
+
+
+def _dpkg_cmp(a, op, b):
+    """dpkg --compare-versions a op b"""
+    try:
+        rc = subprocess.run(
+            ["dpkg", "--compare-versions", a, op, b],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        return rc == 0
+    except OSError:
+        return False
+
+
+def version_lt(a, b):
+    return bool(a) and bool(b) and _dpkg_cmp(a, "lt", b)
+
+
+def installed_versions():
+    """dpkg-query 로 설치된 패키지 {name: version} 를 읽는다."""
+    out = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Status}\n"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        errors="replace",
+        check=False,
+    ).stdout
+    installed = {}
+    for ln in out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) == 3 and parts[2].startswith("install ok installed"):
+            installed[parts[0]] = parts[1]
+    return installed
+
+
+def compute_changes(packages, installed):
+    """저장소 패키지와 설치본을 비교해 업데이트/새 패키지 목록을 만든다."""
+    changes = []
+    for pkg in packages:
+        name = pkg.get("Package", "")
+        candidate = pkg.get("Version", "")
+        if not name or not candidate:
+            continue
+        cur = installed.get(name)
+        item = {
+            "package": name,
+            "installed": cur or "",
+            "candidate": candidate,
+            "section": pkg.get("Section", "misc"),
+            "description": (pkg.get("Description", "") or "").splitlines()[0] if pkg.get("Description") else "",
+            "filename": pkg.get("Filename", ""),
+            "size": pkg.get("Installed-Size", pkg.get("Size", "")),
+        }
+        if cur is None:
+            item["kind"] = "new"
+            changes.append(item)
+        elif version_lt(cur, candidate):
+            item["kind"] = "update"
+            changes.append(item)
+    changes.sort(key=lambda c: (0 if c["kind"] == "update" else 1, c["package"]))
+    return changes
+
+
+def fetch_repo_state():
+    """InRelease + Packages 인덱스를 받아 저장소 상태와 변경사항을 돌려준다."""
+    inrel_raw = http_get(INRELEASE_URL).decode("utf-8", "replace")
+    inrel = parse_inrelease(inrel_raw)
+    if not inrel["signed"]:
+        raise RuntimeError("InRelease 가 PGP 서명(클리어사인) 형식이 아닙니다")
+    if not inrel["fields"].get("Suite"):
+        raise RuntimeError("InRelease 에 Suite 필드가 없습니다")
+    try:
+        raw = http_get(INDEX_URL_GZ)
+        index_text = gzip.decompress(raw).decode("utf-8", "replace")
+    except Exception:
+        index_text = http_get(INDEX_URL_PLAIN).decode("utf-8", "replace")
+    packages = parse_packages(index_text)
+    installed = installed_versions()
+    changes = compute_changes(packages, installed)
+    return {
+        "inrelease": inrel,
+        "packages": packages,
+        "installed": installed,
+        "changes": changes,
+        "fetched_at": datetime.now(KST),
+    }
+
+
+# --------------------------------------------------------------------------
+# GUI
+# --------------------------------------------------------------------------
+def run_gui():
+    try:
+        import tkinter as tk
+        from tkinter import ttk, messagebox, font as tkfont
+    except Exception as exc:  # pragma: no cover - GUI 없는 환경
+        sys.stderr.write("뭉탱이 업데이터: python3-tk(tkinter)가 없어 GUI를 열 수 없습니다: %s\n" % exc)
+        return 2
+
+    class UpdaterApp(tk.Tk):
+        def __init__(self):
+            tk.Tk.__init__(self)
+            self.title(APP_NAME + " — 뭉탱이 리눅스")
+            self.geometry("860x660")
+            self.minsize(700, 540)
+            self.configure(bg=BG)
+            self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+            self.q = queue.Queue()
+            self.busy = False
+            self.busy_mode = None
+            self.changes = []
+            self.repo_ok = False
+            self.proc = None
+
+            fams = set(tkfont.families(self))
+            family = "DejaVu Sans"
+            for cand in ("Noto Sans CJK KR", "Noto Sans KR", "NanumGothic", "DejaVu Sans"):
+                if cand in fams:
+                    family = cand
+                    break
+            self.family = family
+
+            self._init_style(ttk)
+            self._build_ui(tk, ttk)
+            self.after(120, self._pump)
+            self.after(300, self.start_check)
+
+        # ---- 스타일 -----------------------------------------------------
+        def _init_style(self, ttk):
+            style = ttk.Style(self)
+            try:
+                style.theme_use("clam")
+            except Exception:
+                pass
+            style.configure("Mung.TFrame", background=BG)
+            style.configure("MungPanel.TFrame", background=BG_PANEL)
+            style.configure("Mung.TLabel", background=BG, foreground=FG, font=(self.family, 10))
+            style.configure("MungMuted.TLabel", background=BG, foreground="#9C90B5", font=(self.family, 9))
+            style.configure("MungTitle.TLabel", background=BG, foreground=LILAC, font=(self.family, 22, "bold"))
+            style.configure("MungSub.TLabel", background=BG, foreground=CYAN, font=(self.family, 10))
+            style.configure("MungSection.TLabel", background=BG, foreground=LILAC, font=(self.family, 11, "bold"))
+            style.configure(
+                "Mung.TButton",
+                background=BG_PANEL,
+                foreground=FG,
+                bordercolor=LILAC,
+                lightcolor=BG_PANEL,
+                darkcolor=BG_PANEL,
+                focusthickness=0,
+                font=(self.family, 10, "bold"),
+                padding=(14, 8),
+            )
+            style.map(
+                "Mung.TButton",
+                background=[("active", "#3A2C55"), ("disabled", BG_DARK)],
+                foreground=[("disabled", "#6E6288")],
+            )
+            style.configure(
+                "MungAccent.TButton",
+                background=LILAC,
+                foreground=BG_DARK,
+                bordercolor=LILAC,
+                lightcolor=LILAC,
+                darkcolor=LILAC,
+                focusthickness=0,
+                font=(self.family, 10, "bold"),
+                padding=(16, 8),
+            )
+            style.map(
+                "MungAccent.TButton",
+                background=[("active", "#DCCFF2"), ("disabled", "#5A4D73")],
+                foreground=[("disabled", BG_DARK)],
+            )
+            style.configure(
+                "Mung.Horizontal.TProgressbar",
+                troughcolor=BG_DARK,
+                background=CYAN,
+                bordercolor=BG_DARK,
+                lightcolor=CYAN,
+                darkcolor=GREEN,
+            )
+            style.configure(
+                "Mung.Treeview",
+                background=BG_DARK,
+                fieldbackground=BG_DARK,
+                foreground=FG,
+                rowheight=26,
+                bordercolor=BG_PANEL,
+                font=(self.family, 10),
+            )
+            style.configure(
+                "Mung.Treeview.Heading",
+                background=BG_PANEL,
+                foreground=LILAC,
+                font=(self.family, 10, "bold"),
+                padding=(6, 4),
+            )
+            style.map(
+                "Mung.Treeview",
+                background=[("selected", LILAC)],
+                foreground=[("selected", BG_DARK)],
+            )
+            self._style = style
+
+        # ---- UI 구성 ----------------------------------------------------
+        def _build_ui(self, tk, ttk):
+            outer = ttk.Frame(self, style="Mung.TFrame", padding=(16, 12))
+            outer.pack(fill="both", expand=True)
+
+            # 헤더
+            header = ttk.Frame(outer, style="Mung.TFrame")
+            header.pack(fill="x")
+            left = ttk.Frame(header, style="Mung.TFrame")
+            left.pack(side="left", fill="x", expand=True)
+            ttk.Label(left, text="뭉탱이 업데이터", style="MungTitle.TLabel").pack(anchor="w")
+            ttk.Label(
+                left,
+                text="Mungtaengi Linux Update Center · 정품 맞아~",
+                style="MungSub.TLabel",
+            ).pack(anchor="w", pady=(0, 2))
+            self.status_var = tk.StringVar(value="● 저장소 확인 중…")
+            self.status_label = tk.Label(
+                header,
+                textvariable=self.status_var,
+                bg=BG_PANEL,
+                fg=CYAN,
+                font=(self.family, 10, "bold"),
+                padx=12,
+                pady=8,
+                bd=0,
+            )
+            self.status_label.pack(side="right", anchor="n", padx=(8, 0))
+
+            # 진행 바
+            self.progress = ttk.Progressbar(
+                outer, style="Mung.Horizontal.TProgressbar", mode="indeterminate", length=200
+            )
+            self.progress.pack(fill="x", pady=(8, 6))
+
+            # 버튼 줄
+            btns = ttk.Frame(outer, style="Mung.TFrame")
+            btns.pack(fill="x", pady=(2, 10))
+            self.btn_check = ttk.Button(
+                btns, text="업데이트 확인", style="Mung.TButton", command=self.start_check
+            )
+            self.btn_check.pack(side="left")
+            self.btn_update = ttk.Button(
+                btns, text="업데이트 실행", style="MungAccent.TButton", command=self.start_update
+            )
+            self.btn_update.pack(side="left", padx=(8, 0))
+            self.btn_close = ttk.Button(btns, text="닫기", style="Mung.TButton", command=self.on_close)
+            self.btn_close.pack(side="right")
+            self.repo_var = tk.StringVar(value="{0}/{1}".format(REPO_HOST, SUITE))
+            ttk.Label(btns, textvariable=self.repo_var, style="MungMuted.TLabel").pack(
+                side="left", padx=(14, 0)
+            )
+
+            # 변경사항
+            self.changes_title = tk.StringVar(value="패키지 변경사항")
+            ttk.Label(outer, textvariable=self.changes_title, style="MungSection.TLabel").pack(anchor="w")
+            tree_frame = tk.Frame(outer, bg=BG_DARK, highlightthickness=1, highlightbackground=BG_PANEL)
+            tree_frame.pack(fill="both", expand=False, pady=(4, 4))
+            cols = ("package", "installed", "candidate", "kind")
+            self.tree = ttk.Treeview(
+                tree_frame, columns=cols, show="headings", style="Mung.Treeview", height=8
+            )
+            for col, text, width, anchor in (
+                ("package", "패키지", 230, "w"),
+                ("installed", "설치됨", 150, "center"),
+                ("candidate", "업데이트", 150, "center"),
+                ("kind", "상태", 90, "center"),
+            ):
+                self.tree.heading(col, text=text)
+                self.tree.column(col, width=width, anchor=anchor, stretch=(col == "package"))
+            self.tree.tag_configure("update", foreground=YELLOW)
+            self.tree.tag_configure("new", foreground=CYAN)
+            self.tree.tag_configure("empty", foreground="#9C90B5")
+            sb_tree = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=sb_tree.set)
+            self.tree.pack(side="left", fill="both", expand=True)
+            sb_tree.pack(side="right", fill="y")
+            self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+            self.detail_var = tk.StringVar(value="")
+            ttk.Label(outer, textvariable=self.detail_var, style="MungMuted.TLabel", wraplength=800).pack(
+                anchor="w", pady=(0, 8)
+            )
+
+            # 로그
+            ttk.Label(outer, text="진행 로그", style="MungSection.TLabel").pack(anchor="w")
+            log_frame = tk.Frame(outer, bg=BG_DARK, highlightthickness=1, highlightbackground=BG_PANEL)
+            log_frame.pack(fill="both", expand=True, pady=(4, 8))
+            self.log_text = tk.Text(
+                log_frame,
+                bg=BG_DARK,
+                fg=FG,
+                insertbackground=LILAC,
+                selectbackground=LILAC,
+                selectforeground=BG_DARK,
+                relief="flat",
+                wrap="word",
+                font=(self.family, 9),
+                height=10,
+                padx=8,
+                pady=6,
+                state="disabled",
+            )
+            sb_log = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+            self.log_text.configure(yscrollcommand=sb_log.set)
+            self.log_text.pack(side="left", fill="both", expand=True)
+            sb_log.pack(side="right", fill="y")
+            self.log_text.tag_configure("ok", foreground=GREEN)
+            self.log_text.tag_configure("err", foreground=RED)
+            self.log_text.tag_configure("cmd", foreground=LILAC)
+
+            # 푸터
+            footer = ttk.Frame(outer, style="Mung.TFrame")
+            footer.pack(fill="x")
+            self.footer_var = tk.StringVar(value="오늘도 정품 맞아~")
+            ttk.Label(footer, textvariable=self.footer_var, style="Mung.TLabel").pack(side="left")
+            ttk.Label(
+                footer, text="mungtaengi-updater " + __version__, style="MungMuted.TLabel"
+            ).pack(side="right")
+
+        # ---- 큐 / UI 갱신 (메인 스레드) ---------------------------------
+        def _pump(self):
+            try:
+                while True:
+                    kind, payload = self.q.get_nowait()
+                    self._handle(kind, payload)
+            except queue.Empty:
+                pass
+            self.after(80, self._pump)
+
+        def _handle(self, kind, payload):
+            if kind == "log":
+                self._append_log(payload)
+            elif kind == "status":
+                text, color = payload
+                self.status_var.set(text)
+                self.status_label.configure(fg=color)
+            elif kind == "footer":
+                self.footer_var.set(payload)
+            elif kind == "check_ok":
+                self._apply_check(payload)
+            elif kind == "check_fail":
+                self._apply_check_fail(payload)
+            elif kind == "done":
+                self._on_update_done(payload)
+            elif kind == "busy":
+                self._set_busy(payload)
+
+        def _append_log(self, line, tag=None):
+            self.log_text.configure(state="normal")
+            if tag:
+                self.log_text.insert("end", line + "\n", tag)
+            else:
+                self.log_text.insert("end", line + "\n")
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+
+        def _clear_log(self):
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+
+        def _set_busy(self, flag, mode=None):
+            self.busy = bool(flag)
+            self.busy_mode = mode
+            state = "disabled" if flag else "normal"
+            self.btn_check.configure(state=state)
+            self.btn_update.configure(state=state)
+            if flag:
+                self.progress.configure(mode="indeterminate")
+                self.progress.start(12)
+            else:
+                self.progress.stop()
+                self.progress.configure(value=0)
+
+        # ---- 업데이트 확인 ----------------------------------------------
+        def start_check(self):
+            if self.busy:
+                return
+            self._clear_log()
+            self.tree.delete(*self.tree.get_children())
+            self.detail_var.set("")
+            self.changes_title.set("패키지 변경사항")
+            self.q.put(("busy", True))
+            self.q.put(("status", ("● 저장소 확인 중…", CYAN)))
+            t = threading.Thread(target=self._check_worker, daemon=True)
+            t.start()
+
+        def _check_worker(self):
+            self.q.put(("log", "[저장소] InRelease 확인: " + INRELEASE_URL))
+            try:
+                state = fetch_repo_state()
+                inrel = state["inrelease"]["fields"]
+                date = inrel.get("Date", "")
+                self.q.put(("log", "[저장소] 서명 확인: PGP 클리어사인 OK · Suite={0} · Date={1}".format(
+                    inrel.get("Suite", "-"), date)))
+                self.q.put(("log", "[저장소] 패키지 인덱스 {0}개 · 설치본 {1}개 비교 완료".format(
+                    len(state["packages"]), len(state["installed"]))))
+                self.q.put(("check_ok", state))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("check_fail", str(exc)))
+            finally:
+                self.q.put(("busy", False))
+
+        def _apply_check(self, state):
+            self.repo_ok = True
+            self.changes = state["changes"]
+            self.tree.delete(*self.tree.get_children())
+            updates = [c for c in self.changes if c["kind"] == "update"]
+            news = [c for c in self.changes if c["kind"] == "new"]
+            for c in self.changes:
+                kind_text = "업데이트" if c["kind"] == "update" else "새 패키지"
+                self.tree.insert(
+                    "",
+                    "end",
+                    iid=c["package"],
+                    values=(c["package"], c["installed"] or "—", c["candidate"], kind_text),
+                    tags=(c["kind"],),
+                )
+            if not self.changes:
+                self.tree.insert(
+                    "", "end", iid="__empty__", values=("모든 패키지가 최신입니다 (정품 맞아~)", "", "", ""),
+                    tags=("empty",),
+                )
+            self.changes_title.set(
+                "패키지 변경사항 — 업데이트 {0}개 · 새 패키지 {1}개 · 저장소 패키지 {2}개".format(
+                    len(updates), len(news), len(state["packages"])
+                )
+            )
+            fetched = state["fetched_at"].strftime("%Y-%m-%d %H:%M KST")
+            inrel = state["inrelease"]["fields"]
+            if self.changes:
+                self.q.put(("status", ("● 정상 · {0}개 업데이트 가능".format(len(self.changes)), YELLOW)))
+                self.q.put(("footer", random.choice(MEMES_DONE)))
+            else:
+                self.q.put(("status", ("● 정상 · 최신 상태 (정품 맞아~)", GREEN)))
+                self.q.put(("footer", random.choice(MEMES_IDLE)))
+            self._append_log("[저장소] 상태 정상 · {0} · Suite={1} · 확인 시각 {2}".format(
+                REPO_HOST, inrel.get("Suite", "-"), fetched), "ok")
+            if self.changes:
+                self._append_log("[변경사항] 업데이트 {0}개, 새 패키지 {1}개 — '업데이트 실행'을 누르면 한판 돈다!".format(
+                    len(updates), len(news)), "ok")
+                for c in self.changes:
+                    if c["kind"] == "update":
+                        self._append_log("  ↑ {0}: {1} → {2}".format(c["package"], c["installed"], c["candidate"]))
+                    else:
+                        self._append_log("  + {0}: {1} (새 패키지)".format(c["package"], c["candidate"]))
+            else:
+                self._append_log("[변경사항] 없음 — 이미 최신 상태다. 정품 맞아~", "ok")
+
+        def _apply_check_fail(self, msg):
+            self.repo_ok = False
+            self.changes = []
+            self.changes_title.set("패키지 변경사항 — 저장소 확인 실패")
+            self.q.put(("status", ("● 저장소 연결 실패 · 빨개맨", RED)))
+            self.q.put(("footer", "어어 어! 저장소가 안 잡힌다… 인터넷 연결 확인해줍쇼"))
+            self._append_log("[오류] " + msg, "err")
+            self._append_log("[힌트] https://{0}/ 또는 https://{1}/dists/{2}/InRelease 응답을 확인해 주십쇼.".format(
+                REPO_HOST, REPO_HOST, SUITE), "err")
+
+        def _on_tree_select(self, _event=None):
+            sel = self.tree.selection()
+            if not sel or sel[0] == "__empty__":
+                self.detail_var.set("")
+                return
+            for c in self.changes:
+                if c["package"] == sel[0]:
+                    extra = c.get("description", "")
+                    self.detail_var.set("{0} — {1}".format(c["package"], extra))
+                    return
+
+        # ---- 업데이트 실행 ----------------------------------------------
+        def start_update(self):
+            if self.busy:
+                return
+            go = messagebox.askyesno(
+                APP_NAME,
+                "한판 해요!\n\napt-get update && apt-get upgrade 를 실행할까요?\n"
+                "관리자 인증(pkexec) 창이 뜹니다.",
+                parent=self,
+            )
+            if not go:
+                self.footer_var.set("파악다했다! 아직 안 돌렸다 ㅋㅋ")
+                return
+            pkexec = shutil.which("pkexec")
+            if not pkexec:
+                messagebox.showwarning(
+                    APP_NAME,
+                    "pkexec(관리자 인증)를 찾을 수 없습니다.\n\n"
+                    "터미널에서 직접 실행해 주십쇼:\n"
+                    "  sudo apt-get update && sudo apt-get upgrade",
+                    parent=self,
+                )
+                return
+            if os.path.exists(HELPER):
+                cmd = [pkexec, HELPER]
+            else:
+                cmd = [pkexec, "/bin/sh", "-c", "apt-get update && apt-get upgrade -y"]
+            self._clear_log()
+            self.q.put(("busy", True))
+            self.q.put(("status", ("● 업데이트 실행 중…", CYAN)))
+            self.q.put(("footer", "마하 9 속도로 업데이트 중… 잠시만 기다려줍쇼!"))
+            self.q.put(("log", "$ " + " ".join(cmd)))
+            t = threading.Thread(target=self._update_worker, args=(cmd,), daemon=True)
+            t.start()
+
+        def _update_worker(self, cmd):
+            env = os.environ.copy()
+            env.update({
+                "DEBIAN_FRONTEND": "noninteractive",
+                "LC_ALL": "C.UTF-8",
+                "LANG": "C.UTF-8",
+                "PYTHONUNBUFFERED": "1",
+            })
+            rc = 1
+            try:
+                self.proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                )
+                for line in self.proc.stdout:
+                    self.q.put(("log", line.rstrip("\n")))
+                rc = self.proc.wait()
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("log", "[오류] 실행 실패: " + str(exc)))
+                rc = 1
+            finally:
+                self.proc = None
+            self.q.put(("done", rc))
+
+        def _on_update_done(self, rc):
+            if rc == 0:
+                self._append_log("─" * 48, "cmd")
+                self._append_log(random.choice(MEMES_DONE), "ok")
+                self.q.put(("status", ("● 업데이트 완료 · 오옹 나이스!", GREEN)))
+                self.q.put(("footer", "패키지 정비 완료! 정품 맞아~"))
+                messagebox.showinfo(
+                    APP_NAME,
+                    random.choice(MEMES_DONE) + "\n\n패키지 목록을 다시 확인합니다.",
+                    parent=self,
+                )
+                self.after(400, self.start_check)
+            elif rc in (126, 127):
+                self._append_log("[오류] 관리자 인증이 취소되었거나 인증 에이전트(polkit)를 찾지 못했습니다. (exit {0})".format(rc), "err")
+                self.q.put(("status", ("● 인증 취소 · 빨개맨", RED)))
+                self.q.put(("footer", "어어 어! 인증이 취소됐다… 다시 해줍쇼."))
+                messagebox.showwarning(
+                    APP_NAME,
+                    "관리자 인증이 취소되었거나 인증 에이전트(polkit)를 찾지 못했습니다.\n\n"
+                    "터미널에서 직접 실행해 주십쇼:\n"
+                    "  sudo apt-get update && sudo apt-get upgrade",
+                    parent=self,
+                )
+            else:
+                self._append_log("[오류] 업데이트가 실패했습니다. (exit {0}) 로그를 확인해 주십쇼.".format(rc), "err")
+                self.q.put(("status", ("● 업데이트 실패 · 빨개맨", RED)))
+                self.q.put(("footer", "어어 어! 뭔가 잘못됐다… 로그 확인해줍쇼."))
+                messagebox.showerror(
+                    APP_NAME,
+                    "업데이트가 실패했습니다. (exit {0})\n\n진행 로그를 확인해 주십쇼.".format(rc),
+                    parent=self,
+                )
+
+        def on_close(self):
+            if self.busy:
+                if not messagebox.askyesno(APP_NAME, "아직 작업이 진행 중입니다. 그래도 닫을까요?", parent=self):
+                    return
+            self.destroy()
+
+    app = UpdaterApp()
+    app.mainloop()
+    return 0
+
+
+def run_cli_check():
+    print(APP_NAME + " " + __version__ + " — " + REPO_HOST + "/" + SUITE)
+    try:
+        state = fetch_repo_state()
+    except Exception as exc:  # noqa: BLE001
+        print("[오류] 저장소 확인 실패: {0}".format(exc), file=sys.stderr)
+        return 1
+    inrel = state["inrelease"]["fields"]
+    print("InRelease: 서명 클리어사인 OK · Suite={0} · Date={1}".format(
+        inrel.get("Suite", "-"), inrel.get("Date", "-")))
+    print("저장소 패키지 {0}개 · 설치본 {1}개 · 변경사항 {2}개".format(
+        len(state["packages"]), len(state["installed"]), len(state["changes"])))
+    for c in state["changes"]:
+        if c["kind"] == "update":
+            print("  ↑ {0}: {1} → {2}".format(c["package"], c["installed"], c["candidate"]))
+        else:
+            print("  + {0}: {1} (새 패키지)".format(c["package"], c["candidate"]))
+    if not state["changes"]:
+        print("  모든 패키지가 최신입니다 — 정품 맞아~")
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--version" in argv or "-V" in argv:
+        print("mungtaengi-updater " + __version__)
+        return 0
+    if "--help" in argv or "-h" in argv:
+        print("사용법: mungtaengi-updater [--check] [--version]")
+        return 0
+    if "--check" in argv:
+        return run_cli_check()
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        sys.stderr.write("뭉탱이 업데이터: DISPLAY가 없어 GUI를 열 수 없습니다. 터미널에서는 --check 를 써 주십쇼.\n")
+        return 2
+    return run_gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

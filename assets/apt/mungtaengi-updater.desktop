@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=뭉탱이 업데이터
+Name[en]=Mungtaengi Updater
+Comment=뭉탱이 리눅스 공식 업데이트 관리자 (apt.opencard.uk)
+Comment[en]=Official update manager for Mungtaengi Linux (apt.opencard.uk)
+Exec=mungtaengi-updater
+Icon=mungtaengi-updater
+Terminal=false
+Categories=System;PackageManager;
+Keywords=update;upgrade;apt;mungtaengi;뭉탱이;업데이트;정품;
+StartupNotify=true
+StartupWMClass=Tk

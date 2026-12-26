@@ -1,0 +1,6 @@
+Types: deb
+URIs: https://apt.opencard.uk
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /usr/share/keyrings/mungtaengi-archive-keyring.gpg

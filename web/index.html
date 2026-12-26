@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>뭉탱이 리눅스 APT 저장소 — apt.opencard.uk</title>
+<meta name="description" content="뭉탱이 리눅스 공식 Debian APT 저장소 (apt.opencard.uk). GPG 서명된 .deb 패키지(키링·릴리즈 메타·뭉탱이 업데이터 GUI)를 한 줄 명령으로 설치하세요.">
+<meta name="theme-color" content="#1A1426">
+<meta property="og:title" content="뭉탱이 리눅스 APT 저장소 — apt.opencard.uk">
+<meta property="og:description" content="한 줄이면 끝난다. 정품 맞아~ — 뭉탱이 리눅스 공식 Debian APT 저장소">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://apt.opencard.uk/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-inner">
+    <a class="brand" href="/">
+      <span class="logo" aria-hidden="true">ㅊ</span>
+      <span class="brand-text">
+        <strong>뭉탱이 리눅스</strong>
+        <span>APT 저장소 · apt.opencard.uk</span>
+      </span>
+    </a>
+    <nav class="nav">
+      <a href="#install">설치</a>
+      <a href="#status">상태</a>
+      <a href="#packages">패키지</a>
+      <a href="#updater">업데이터</a>
+      <a href="#repo">저장소</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero wrap">
+    <div class="hero-text">
+      <span class="chip">stable · main · amd64 · GPG 서명</span>
+      <h1>한 줄이면 끝난다.<br><span class="lilac">정품 맞아~</span></h1>
+      <p class="lead">
+        뭉탱이 리눅스 공식 Debian APT 저장소입니다. GPG 서명된 <code>.deb</code> 패키지와
+        케인 밈 컨셉의 <strong>뭉탱이 업데이터</strong> GUI를 한 줄 설치 명령으로 붙일 수 있습니다.
+      </p>
+      <div class="hero-actions">
+        <a class="btn primary" href="#install">설치 명령 복사하기</a>
+        <a class="btn" href="https://github.com/opencard-memory/mungtangei-linux" rel="noopener">GitHub 저장소</a>
+      </div>
+    </div>
+    <div class="hero-art" aria-hidden="true">
+      <div class="glass">
+        <div class="juice"></div>
+        <div class="glass-label">녹즙</div>
+      </div>
+      <div class="glyph">ㅊ</div>
+    </div>
+  </section>
+
+  <section id="install" class="wrap section">
+    <h2><span class="num">01</span> 한 줄 설치</h2>
+    <p class="desc">키링 설치 → DEB822 소스 등록 → <code>apt update</code> → <code>mungtaengi-updater</code> 설치까지 한 번에 합니다.</p>
+    <div class="code-card">
+      <div class="code-head">
+        <span class="dots"><i></i><i></i><i></i></span>
+        <span class="code-title">terminal</span>
+        <button class="copy" type="button" data-copy="sudo sh -c &quot;$(curl -fsSL https://apt.opencard.uk/install.sh)&quot;">복사</button>
+      </div>
+      <pre><code>sudo sh -c "$(curl -fsSL https://apt.opencard.uk/install.sh)"</code></pre>
+    </div>
+    <details class="manual">
+      <summary>수동으로 연결하기 (DEB822 · Signed-By)</summary>
+      <div class="code-card small">
+        <div class="code-head">
+          <span class="code-title">manual install</span>
+          <button class="copy" type="button" data-copy="sudo curl -fsSL https://apt.opencard.uk/mungtaengi-archive-keyring.gpg -o /usr/share/keyrings/mungtaengi-archive-keyring.gpg
+sudo curl -fsSL https://apt.opencard.uk/mungtaengi.sources -o /etc/apt/sources.list.d/mungtaengi.sources
+sudo apt update
+sudo apt install mungtaengi-updater">복사</button>
+        </div>
+        <pre><code>sudo curl -fsSL https://apt.opencard.uk/mungtaengi-archive-keyring.gpg -o /usr/share/keyrings/mungtaengi-archive-keyring.gpg
+sudo curl -fsSL https://apt.opencard.uk/mungtaengi.sources -o /etc/apt/sources.list.d/mungtaengi.sources
+sudo apt update
+sudo apt install mungtaengi-updater</code></pre>
+      </div>
+      <p class="hint">설치 스크립트를 먼저 보고 싶다면 <a href="/install.sh">/install.sh</a> 를 열어 보세요. 스크립트는 root 권한에서만 동작합니다.</p>
+    </details>
+  </section>
+
+  <section id="status" class="wrap section">
+    <h2><span class="num">02</span> 저장소 상태</h2>
+    <div class="status-card" id="status-card">
+      <div class="status-line">
+        <span class="pulse" id="status-dot" aria-hidden="true"></span>
+        <strong id="status-text">저장소 상태 확인 중…</strong>
+        <span class="status-sub" id="status-sub"></span>
+      </div>
+      <dl class="status-grid">
+        <div><dt>주소</dt><dd><code>https://apt.opencard.uk</code></dd></div>
+        <div><dt>Suite / Codename</dt><dd id="st-suite">—</dd></div>
+        <div><dt>Components / Architectures</dt><dd id="st-arch">—</dd></div>
+        <div><dt>마지막 갱신 (Release Date)</dt><dd id="st-date">—</dd></div>
+        <div><dt>등록 패키지</dt><dd id="st-count">—</dd></div>
+        <div><dt>서명 키 지문</dt><dd><code class="fp">18F1 D785 9B5F 2D32 7604 5394 AC11 CBFA 4850 40E0</code></dd></div>
+      </dl>
+      <div class="status-links">
+        <a href="/dists/stable/InRelease">InRelease</a>
+        <a href="/dists/stable/Release">Release</a>
+        <a href="/dists/stable/Release.gpg">Release.gpg</a>
+        <a href="/mungtaengi-archive-keyring.gpg">mungtaengi-archive-keyring.gpg</a>
+        <a href="/dists/stable/main/binary-amd64/Packages">Packages</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="packages" class="wrap section">
+    <h2><span class="num">03</span> 패키지 목록</h2>
+    <p class="desc">인덱스(<code>dists/stable/main/binary-amd64/Packages</code>)에서 실시간으로 읽어 옵니다.</p>
+    <div class="pkg-grid" id="pkg-grid">
+      <article class="pkg">
+        <header><h3>mungtaengi-archive-keyring</h3><span class="ver">2026.12.27</span></header>
+        <p>뭉탱이 리눅스 공식 APT 저장소 서명 공개키와 DEB822 소스 설정(<code>/etc/apt/sources.list.d/mungtaengi.sources</code>).</p>
+      </article>
+      <article class="pkg">
+        <header><h3>mungtaengi-release</h3><span class="ver">1.0</span></header>
+        <p>뭉탱이 리눅스 1.0 (Yuringesung) 버전 메타 패키지. 키링과 업데이터를 함께 끌어옵니다.</p>
+      </article>
+      <article class="pkg">
+        <header><h3>mungtaengi-updater</h3><span class="ver">1.0.0</span></header>
+        <p>케인 밈 컨셉의 뭉탱이 업데이터 GUI. 업데이트 확인 · 변경사항 표시 · <code>pkexec</code> 실행과 진행 로그.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="updater" class="wrap section">
+    <h2><span class="num">04</span> 뭉탱이 업데이터</h2>
+    <div class="feature-grid">
+      <div class="feature"><span class="fi">🔎</span><h3>업데이트 확인</h3><p><code>apt.opencard.uk</code> 의 <code>InRelease</code>·<code>Packages</code> 를 받아 설치본과 비교합니다. root 없이 확인 가능.</p></div>
+      <div class="feature"><span class="fi">📦</span><h3>패키지 변경사항 표시</h3><p>업데이트(<code>설치됨 → 최신</code>)와 새 패키지를 구분해 보여 주고, 선택하면 설명을 보여 줍니다.</p></div>
+      <div class="feature"><span class="fi">⚡</span><h3>pkexec 실행 · 진행 로그</h3><p>관리자 인증(pkexec)으로 <code>apt-get update &amp;&amp; apt-get upgrade</code> 를 실행하고 출력 줄을 그대로 표시합니다.</p></div>
+      <div class="feature"><span class="fi">🐧</span><h3>앱 메뉴 등록</h3><p>앱 메뉴 <strong>시스템 &gt; 뭉탱이 업데이터</strong>. 터미널에서는 <code>mungtaengi-updater --check</code> 로 확인만 할 수 있습니다.</p></div>
+    </div>
+  </section>
+
+  <section id="repo" class="wrap section">
+    <h2><span class="num">05</span> 저장소 구조</h2>
+    <div class="code-card small">
+      <div class="code-head"><span class="code-title">/srv/mungtaengi-apt</span></div>
+      <pre><code>index.html  style.css  app.js            ← 이 페이지
+install.sh                               ← 한 줄 설치 스크립트
+mungtaengi.sources                       ← DEB822 소스 파일
+mungtaengi-archive-keyring.gpg (.asc)    ← GPG 공개키 (RSA 4096)
+pool/main/m/&lt;패키지&gt;/&lt;패키지&gt;_&lt;버전&gt;_all.deb
+dists/stable/InRelease                   ← PGP 클리어사인 (Signed-By 검증용)
+dists/stable/Release · Release.gpg
+dists/stable/main/binary-amd64/Packages(.gz) · Release
+dists/stable/main/binary-all/Packages(.gz)   · Release</code></pre>
+    </div>
+    <p class="hint">새 <code>.deb</code> 를 <code>pool/</code> 에 넣고 <code>sudo /opt/mungtaengi-apt/publish.sh</code> 한 번이면 인덱스와 서명이 모두 갱신됩니다.
+      서명 키: <code>Mungtaengi Linux Archive Signing Key &lt;apt@opencard.uk&gt;</code> · 소스: <a href="https://github.com/opencard-memory/mungtangei-linux" rel="noopener">opencard-memory/mungtangei-linux</a></p>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-inner">
+    <span>뭉탱이로 있다가 유링게슝 아니그냥~ · 뭉탱이 리눅스 APT 저장소</span>
+    <span><a href="https://github.com/opencard-memory/mungtangei-linux" rel="noopener">GitHub</a> · apt@opencard.uk</span>
+  </div>
+</footer>
+<script src="app.js" defer></script>
+</body>
+</html>

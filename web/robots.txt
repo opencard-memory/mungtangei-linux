@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /pool/
+
+Sitemap: https://apt.opencard.uk/sitemap.xml

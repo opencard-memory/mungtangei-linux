@@ -12,6 +12,8 @@ Debian Stable + XFCE4 기반 커스텀 라이브 ISO 빌드 스크립트 모음�
   한글 입력기(fcitx5), 자동 로그인, 알림 훅, OOBE 연동, 로케일·시간대 적용 헬퍼(`mungtaengi-set-locale`, `mungtaengi-set-region`)
 - `assets/logo.txt`: `fastfetch`용 ASCII 로고
 - `assets/mungtaengi-oobe.py`: 초기 설정 마법사(BGM/지역/언어 → 시간대·로케일 반영)
+- `assets/apt/`: 뭉탱이 APT 저장소 오버레이 — GPG 공개키(`mungtaengi-archive-keyring.gpg`), DEB822 소스(`mungtaengi.sources`), **뭉탱이 업데이터** GUI(`mungtaengi-updater`, Tkinter)
+- `packaging/`: APT 저장소용 `.deb` 빌드(`build-debs.sh`), 인덱스·서명 퍼블리시(`publish.sh`), 한 줄 설치 스크립트(`install.sh`), 랜딩 페이지(`../web/`), 서버 설정(`server/`)
 - `assets/` 미디어 에셋(저장소에 포함 — 바로 빌드 가능):
   - `boot-splash.png`(GRUB 배경), `wallpaper.png`·`lightdm-greeting.png`·`face.png`(데스크톱·로그인 화면)
   - `plymouth/`(부팅 애니메이션 16프레임 + `mach9.png`), `sound-theme/`(이벤트 사운드 10종)
@@ -31,6 +33,31 @@ sudo ./build.sh
 - **수동 실행**: Actions 탭의 `Build Mungtaengi Linux ISO` → `Run workflow`(`workflow_dispatch`)
 - **태그 빌드**: `git tag v0.2.1 && git push origin v0.2.1`처럼 `v*` 태그를 푸시하면 ISO를 빌드해 GitHub Release에 `mungtaengi-linux-amd64.iso`와 SHA-256 체크섬 파일을 자동 업로드합니다.
 - 빌드를 마치면 실행 방법과 관계없이 ISO·체크섬이 Actions artifact(`mungtaengi-linux-amd64-iso`)로도 업로드됩니다.
+
+## APT 저장소 (apt.opencard.uk)
+
+뭉탱이 리눅스 공식 Debian APT 저장소: **https://apt.opencard.uk** (Oracle `dc01` 의 `/srv/mungtaengi-apt/`, Cloudflare Tunnel 뒤 nginx)
+
+```bash
+# 한 줄 설치: 키링 + DEB822 소스 등록 + apt update + 뭉탱이 업데이터 설치
+sudo sh -c "$(curl -fsSL https://apt.opencard.uk/install.sh)"
+
+# 수동 연결
+sudo curl -fsSL https://apt.opencard.uk/mungtaengi-archive-keyring.gpg -o /usr/share/keyrings/mungtaengi-archive-keyring.gpg
+sudo curl -fsSL https://apt.opencard.uk/mungtaengi.sources -o /etc/apt/sources.list.d/mungtaengi.sources
+sudo apt update && sudo apt install mungtaengi-updater
+```
+
+| 패키지 | 버전 | 설명 |
+|---|---|---|
+| `mungtaengi-archive-keyring` | 2026.12.27 | 저장소 GPG 공개키(`/usr/share/keyrings/mungtaengi-archive-keyring.gpg`)와 DEB822 소스(`/etc/apt/sources.list.d/mungtaengi.sources`, `Signed-By` 지정) |
+| `mungtaengi-release` | 1.0 | 뭉탱이 리눅스 1.0 (Yuringesung) 버전 메타 패키지 (`/etc/mungtaengi-release`) |
+| `mungtaengi-updater` | 1.0.0 | 케인 밈 컨셉 업데이트 GUI — `apt.opencard.uk` 변경사항 확인, `pkexec` 로 `apt-get update && apt-get upgrade` 실행·진행 로그, 앱 메뉴 **시스템 > 뭉탱이 업데이터** (`mungtaengi-updater --check` 로 터미널 확인) |
+
+- 서명 키: `Mungtaengi Linux Archive Signing Key <apt@opencard.uk>` (RSA 4096, 지문 `18F1 D785 9B5F 2D32 7604 5394 AC11 CBFA 4850 40E0`)
+- 구조: `pool/main/m/<패키지>/<패키지>_<버전>_all.deb` · `dists/stable/{InRelease,Release,Release.gpg}` · `dists/stable/main/binary-{amd64,all}/{Packages,Packages.gz,Release}`
+- 새 `.deb` 퍼블리시(`dc01`): `/opt/mungtaengi-apt/publish.sh` (pool 스캔 → `apt-ftparchive` 인덱스 → `gpg` 로 `InRelease`·`Release.gpg` 서명 → `gpgv` 자체 검증)
+- ISO 빌드(`chroot-setup.sh`)는 `assets/apt/` 오버레이로 키링·소스·업데이터를 넣고, 빌드 중 `apt.opencard.uk` 에서 패키지 설치를 시도합니다(저장소에 못 닿으면 로컬 오버레이로 폴백해 워크플로가 깨지지 않습니다).
 
 ## 밈 OS 구성
 
