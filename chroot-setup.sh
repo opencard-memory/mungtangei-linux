@@ -817,8 +817,9 @@ if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mu
     fi
     install -m 644 /tmp/assets/apt/mungtaengi.sources /etc/apt/sources.list.d/mungtaengi.sources
 
-    # pkexec 가 데스크톱에서 실제로 인증 창을 띄울 수 있게 polkitd + lxpolkit(인증 에이전트) 준비
-    apt-get install -y --no-install-recommends pkexec polkitd lxpolkit || true
+    # HTTPS 저장소 검증용 CA 번들 + pkexec 가 데스크톱에서 실제로 인증 창을 띄울 수 있게 polkitd + lxpolkit(인증 에이전트) 준비
+    apt-get install -y --no-install-recommends ca-certificates pkexec polkitd lxpolkit || true
+    update-ca-certificates || true
 
     # 공식 저장소(apt.opencard.uk)에서 서명 검증을 거쳐 패키지로 설치 (성공하면 dpkg 등록됨)
     MUNGTAENGI_APT_OK=0
