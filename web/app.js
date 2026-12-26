@@ -84,7 +84,7 @@
       var desc = (p.Description || "").split("\n").map(esc).join("<br>");
       var meta = [];
       if (p.Architecture) meta.push("arch: " + esc(p.Architecture));
-      if (p.Installed-Size) meta.push("설치 크기: " + esc(sizeLabel(p.Installed-Size)));
+      if (p["Installed-Size"]) meta.push("설치 크기: " + esc(sizeLabel(p["Installed-Size"])));
       if (p.Section) meta.push("section: " + esc(p.Section));
       if (p.Filename) meta.push('<a href="/' + esc(p.Filename) + '">' + esc(p.Filename.split("/").pop()) + ' ↓</a>');
       return '<article class="pkg">' +
@@ -119,7 +119,7 @@
       }
       if ((el = document.getElementById("st-date"))) el.textContent = fmtDate(rel.Date);
       if ((el = document.getElementById("st-count"))) el.textContent = pkgs.length + "개";
-      setStatus(true, "저장소 정상 · InRelease / Packages 응답 OK",
+      setStatus(true, "저장소 정상 · Release / Packages 응답 OK",
         "stable · " + pkgs.length + "개 패키지 · " + fmtDate(rel.Date));
       renderPackages(pkgs);
     }).catch(function (err) {
