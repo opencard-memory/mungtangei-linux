@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "[*] apt 저장소 설정"
+echo "[*] 빌드용 Debian 13(trixie) 공식 apt 저장소 설정"
+# ISO 빌드 중에는 Debian 직접 다운로드: 중계 서버 장애나 대용량 빌드 트래픽에 의존하지 않는다.
 cat << 'APT_EOF' > /etc/apt/sources.list
-deb http://deb.debian.org/debian/ stable main contrib non-free non-free-firmware
-deb http://security.debian.org/debian-security stable-security main contrib non-free non-free-firmware
-deb http://deb.debian.org/debian/ stable-updates main contrib non-free non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian/ trixie main contrib non-free non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://security.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian/ trixie-updates main contrib non-free non-free-firmware
 APT_EOF
 
 apt-get update
 
 echo "[*] 커널 및 라이브 부팅 필수 패키지 설치"
 apt-get install -y --no-install-recommends \
+    ca-certificates \
     linux-image-amd64 \
     live-boot \
     plymouth \
@@ -873,3 +875,15 @@ update-initramfs -u -k all
 echo "[*] apt 캐시 정리"
 apt-get clean
 rm -rf /var/lib/apt/lists/*
+
+echo "[*] 설치된 OS의 기본 Debian 패키지 중계 저장소 설정"
+# 빌드는 직접 미러를 사용하지만, 새 ISO의 Debian 패키지와 업데이트는 OpenCard 중계로 받는다.
+# 같은 도메인의 별도 경로 및 원본 서명 키로 Debian 보안·포인트 업데이트와 뭉탱이 전용 OS 저장소를 구분한다.
+# 부팅 후 APT가 HTTPS 서버와 공식 Debian 서명을 검증할 수 있어야 한다.
+test -s /etc/ssl/certs/ca-certificates.crt
+test -s /usr/share/keyrings/debian-archive-keyring.gpg
+cat << 'APT_RUNTIME_EOF' > /etc/apt/sources.list
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://apt.opencard.uk/debian trixie main contrib non-free non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://apt.opencard.uk/debian-security trixie-security main contrib non-free non-free-firmware
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://apt.opencard.uk/debian trixie-updates main contrib non-free non-free-firmware
+APT_RUNTIME_EOF

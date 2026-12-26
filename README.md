@@ -34,6 +34,30 @@ sudo ./build.sh
 - **태그 빌드**: `git tag v0.2.1 && git push origin v0.2.1`처럼 `v*` 태그를 푸시하면 ISO를 빌드해 GitHub Release에 `mungtaengi-linux-amd64.iso`와 SHA-256 체크섬 파일을 자동 업로드합니다.
 - 빌드를 마치면 실행 방법과 관계없이 ISO·체크섬이 Actions artifact(`mungtaengi-linux-amd64-iso`)로도 업로드됩니다.
 
+## Debian 기본 패키지 및 업데이트 경로
+
+새 ISO는 Debian 13(trixie)에 고정되며 기본 제공 APT 저장소 모두
+`apt.opencard.uk`를 통해 연결됩니다.
+
+| 저장소 | URI | 서명 키 |
+|---|---|---|
+| Debian 일반 패키지 (`trixie`) | `https://apt.opencard.uk/debian` | Debian 공식 아카이브 |
+| Debian 포인트 업데이트 (`trixie-updates`) | `https://apt.opencard.uk/debian` | Debian 공식 아카이브 |
+| Debian 보안 업데이트 (`trixie-security`) | `https://apt.opencard.uk/debian-security` | Debian 공식 아카이브 |
+| 뭉탱이 전용 OS 업데이트 (`stable`) | `https://apt.opencard.uk` | 뭉탱이 공식 아카이브 |
+
+중계된 Debian 패키지는 공식 Debian 서명으로 검증하며 뭉탱이 전용
+저장소는 별도 설정(`mungtaengi.sources`)과 서명 키를 그대로
+사용합니다. ISO 빌드 자체는 대용량 다운로드를 고려해 공식 Debian
+서버에서 직접 받습니다.
+
+기존 설치에서는 APT 소스 설정을 백업한 후 Debian 13의 세 기본
+저장소를 위 중계 경로로 바꿀 수 있습니다. 사용자 지정 저장소 및
+뭉탱이 전용 저장소의 설정은 유지하세요. 중계 장애 시 Debian 일반/
+포인트 업데이트 URI는 `https://deb.debian.org/debian/`, 보안 업데이트
+URI는 `https://security.debian.org/debian-security`로 되돌릴 수 있습니다.
+이 경우에도 trixie 계열의 배포판 이름과 Debian 서명 키를 유지하세요.
+
 ## APT 저장소 (apt.opencard.uk)
 
 뭉탱이 리눅스 공식 Debian APT 저장소: **https://apt.opencard.uk** (Oracle `dc01` 의 `/srv/mungtaengi-apt/`, Cloudflare Tunnel 뒤 nginx)

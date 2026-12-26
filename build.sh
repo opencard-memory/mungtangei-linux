@@ -33,11 +33,11 @@ DEPS=(debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-com
 apt-get update -qq
 apt-get install -y --no-install-recommends "${DEPS[@]}"
 
-echo "[2/6] Debian stable (amd64) 베이스 시스템 다운로드 중..."
+echo "[2/6] Debian 13 (trixie, amd64) 베이스 시스템 다운로드 중..."
 rm -rf "${WORK_DIR}"
 mkdir -p "${CHROOT_DIR}" "${ISO_DIR}/live" "${ISO_DIR}/boot/grub"
 
-debootstrap --arch=amd64 --variant=minbase stable "${CHROOT_DIR}" http://deb.debian.org/debian/
+debootstrap --arch=amd64 --variant=minbase trixie "${CHROOT_DIR}" http://deb.debian.org/debian/
 
 echo "[3/6] chroot 환경 준비 및 스크립트 복사 중..."
 cp "${SCRIPT_DIR}/chroot-setup.sh" "${CHROOT_DIR}/tmp/chroot-setup.sh"
