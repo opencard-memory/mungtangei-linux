@@ -251,6 +251,10 @@ def run_gui():
             self._build_ui(tk, ttk)
             self.after(120, self._pump)
             self.after(300, self.start_check)
+            # 스모크 테스트용: 지정한 ms 뒤에 자동으로 닫힌다 (평소에는 미설정)
+            _autoclose = os.environ.get("MUNGTAENGI_UPDATER_AUTOCLOSE_MS")
+            if _autoclose and _autoclose.isdigit():
+                self.after(int(_autoclose), self.destroy)
 
         # ---- 스타일 -----------------------------------------------------
         def _init_style(self, ttk):
