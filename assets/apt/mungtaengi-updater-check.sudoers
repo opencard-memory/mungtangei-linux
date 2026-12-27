@@ -1,0 +1,3 @@
+# 뭉탱이 업데이터 — 백그라운드 1시간 주기 업데이트 확인 헬퍼 (무비번 폴백)
+# 이 스크립트는 인자를 받지 않으며 apt-get update 와 업그레이드 개수 조회(-s)만 실행합니다.
+%sudo ALL=(root) NOPASSWD: /usr/lib/mungtaengi-updater/check-updates.sh

@@ -66,7 +66,14 @@ apt-get install -y --no-install-recommends \
     fcitx5-hangul \
     fcitx5-config-qt \
     sox \
-    libsox-fmt-all
+    libsox-fmt-all \
+    wine \
+    wine64 \
+    obs-studio \
+    obs-plugins \
+    xcape \
+    gvfs \
+    xfce4-screensaver
 
 echo "[*] Firefox 아이콘 별칭(firefox.png) 준비 (패널 트레이·런처 아이콘 누락 방지)"
 # firefox-esr 패키지는 hicolor 에 firefox-esr.png 만 두는데, Firefox 의 StatusNotifier(트레이) 아이콘 이름은 firefox 다.
@@ -560,6 +567,10 @@ if xfconf-query -c xfce4-panel -l 2>/dev/null | grep -q '^/panels/panel-1/'; the
         -s 0.102 -s 0.078 -s 0.149 -s 0.85 >/dev/null 2>&1 || true
 fi
 
+# 3-1) 바탕화면 휴지통·홈 아이콘 표시 (휴지통은 기본으로 켜 둔다)
+set_xprop xfce4-desktop /desktop-icons/file-icons/show-trash true bool
+set_xprop xfce4-desktop /desktop-icons/file-icons/show-home true bool
+
 # 3-2) 바탕화면 .desktop 런처를 XFCE에서 신뢰(실행 가능) 상태로 유지
 #      (실행 비트 + gio metadata::xfce-exe-checksum / metadata::trusted)
 if command -v gio >/dev/null 2>&1; then
@@ -608,7 +619,24 @@ if [[ -d /tmp/assets/sound-theme ]]; then
     cp -r /tmp/assets/sound-theme/. /usr/share/sounds/mungtaengi/
     XSET=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
     if [[ -f "$XSET" ]]; then
-        sed -i 's|name="SoundThemeName" type="string" value="default"|name="SoundThemeName" type="string" value="mungtaengi"|; s|name="EnableEventSounds" type="bool" value="false"|name="EnableEventSounds" type="bool" value="true"|; s|name="EnableInputFeedbackSounds" type="bool" value="false"|name="EnableInputFeedbackSounds" type="bool" value="true"|; s|name="ThemeName" type="string" value="Xfce"|name="ThemeName" type="string" value="Adwaita-dark"|; s|name="IconThemeName" type="string" value="[^"]*"|name="IconThemeName" type="string" value="elementary-xfce"|; s|name="FontName" type="string" value="Sans 10"|name="FontName" type="string" value="Noto Sans CJK KR 10"|' "$XSET"
+        sed -i \
+            -e 's|name="SoundThemeName" type="string" value="[^"]*"|name="SoundThemeName" type="string" value="mungtaengi"|' \
+            -e 's|name="EnableEventSounds" type="bool" value="[^"]*"|name="EnableEventSounds" type="bool" value="true"|' \
+            -e 's|name="EnableInputFeedbackSounds" type="bool" value="[^"]*"|name="EnableInputFeedbackSounds" type="bool" value="true"|' \
+            -e 's|name="ThemeName" type="string" value="[^"]*"|name="ThemeName" type="string" value="Adwaita-dark"|' \
+            -e 's|name="IconThemeName" type="string" value="[^"]*"|name="IconThemeName" type="string" value="elementary-xfce"|' \
+            -e 's|name="FontName" type="string" value="[^"]*"|name="FontName" type="string" value="Noto Sans CJK KR 10"|' \
+            "$XSET"
+        # 기본값이 달라 sed 가 못 찾았어도 뭉탱이 사운드 테마 3종은 반드시 켜지게 보장
+        if ! grep -q 'name="SoundThemeName" type="string" value="mungtaengi"' "$XSET"; then
+            sed -i 's|<property name="Net" type="empty">|<property name="Net" type="empty">\n    <property name="SoundThemeName" type="string" value="mungtaengi"/>|' "$XSET"
+        fi
+        if ! grep -q 'name="EnableEventSounds" type="bool" value="true"' "$XSET"; then
+            sed -i 's|name="SoundThemeName" type="string" value="mungtaengi"/>|name="SoundThemeName" type="string" value="mungtaengi"/>\n    <property name="EnableEventSounds" type="bool" value="true"/>|' "$XSET"
+        fi
+        if ! grep -q 'name="EnableInputFeedbackSounds" type="bool" value="true"' "$XSET"; then
+            sed -i 's|name="EnableEventSounds" type="bool" value="true"/>|name="EnableEventSounds" type="bool" value="true"/>\n    <property name="EnableInputFeedbackSounds" type="bool" value="true"/>|' "$XSET"
+        fi
     fi
     cat << 'GS_EOF' > /usr/share/glib-2.0/schemas/99_mungtaengi.gschema.override
 [org.gnome.desktop.sound]
@@ -908,15 +936,42 @@ if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mu
         MUNGTAENGI_APT_OK=1
     fi
 
-    # 저장소에 못 닿는 빌드 환경에서도 동일 파일을 오버레이로 보장 (오프라인 폴백)
-    if [[ "${MUNGTAENGI_APT_OK}" -ne 1 ]]; then
-        echo "  [!] apt.opencard.uk 설치 실패 → 로컬 오버레이로 계속"
-        [[ -f /tmp/assets/apt/mungtaengi-updater ]] && install -D -m 755 /tmp/assets/apt/mungtaengi-updater /usr/bin/mungtaengi-updater
-        [[ -f /tmp/assets/apt/apply-updates.sh ]] && install -D -m 755 /tmp/assets/apt/apply-updates.sh /usr/lib/mungtaengi-updater/apply-updates.sh
-        [[ -f /tmp/assets/apt/mungtaengi-updater.desktop ]] && install -D -m 644 /tmp/assets/apt/mungtaengi-updater.desktop /usr/share/applications/mungtaengi-updater.desktop
-        [[ -f /tmp/assets/apt/mungtaengi-updater.svg ]] && install -D -m 644 /tmp/assets/apt/mungtaengi-updater.svg /usr/share/icons/hicolor/scalable/apps/mungtaengi-updater.svg
-        [[ -f /tmp/assets/apt/uk.opencard.mungtaengi.updater.policy ]] && install -D -m 644 /tmp/assets/apt/uk.opencard.mungtaengi.updater.policy /usr/share/polkit-1/actions/uk.opencard.mungtaengi.updater.policy
+    # 뭉탱이 업데이터 1.0.3+ 오버레이(로그인 자동 시작 · 1시간 주기 백그라운드 확인 · --with-new-pkgs) 보장
+    #   · apt.opencard.uk 에서 mungtaengi-updater 1.0.3 이상을 설치하면 그 패키지가 이미
+    #     /etc/xdg/autostart/mungtaengi-updater-autostart.desktop (로그인 시 1회 창 + 1시간 주기 확인),
+    #     /usr/lib/mungtaengi-updater/check-updates.sh (무비번 확인 헬퍼), polkit 정책, sudoers 규칙을
+    #     같은 이름·경로로 담고 있다. ISO 가 다른 이름의 오토스타트 파일을 하나 더 깔면 로그인 때
+    #     업데이터 창이 두 번 뜨므로, 패키지가 오래됐거나(구버전) 오프라인 빌드처럼 파일이 빠졌을 때만
+    #     패키지와 똑같은 이름·경로로 채워 넣는다.
+    install_mungtaengi_updater_overlay() {
+        install -D -m 755 /tmp/assets/apt/mungtaengi-updater /usr/bin/mungtaengi-updater
+        install -D -m 755 /tmp/assets/apt/apply-updates.sh /usr/lib/mungtaengi-updater/apply-updates.sh
+        install -D -m 755 /tmp/assets/apt/check-updates.sh /usr/lib/mungtaengi-updater/check-updates.sh
+        install -D -m 644 /tmp/assets/apt/mungtaengi-updater-autostart.desktop /etc/xdg/autostart/mungtaengi-updater-autostart.desktop
+        install -D -m 644 /tmp/assets/apt/mungtaengi-updater.desktop /usr/share/applications/mungtaengi-updater.desktop
+        install -D -m 644 /tmp/assets/apt/mungtaengi-updater.svg /usr/share/icons/hicolor/scalable/apps/mungtaengi-updater.svg
+        install -D -m 644 /tmp/assets/apt/uk.opencard.mungtaengi.updater.policy /usr/share/polkit-1/actions/uk.opencard.mungtaengi.updater.policy
+        if [[ -f /tmp/assets/apt/uk.opencard.mungtaengi.updater.check.policy ]]; then
+            install -D -m 644 /tmp/assets/apt/uk.opencard.mungtaengi.updater.check.policy /usr/share/polkit-1/actions/uk.opencard.mungtaengi.updater.check.policy
+        fi
+        if [[ -f /tmp/assets/apt/mungtaengi-updater-check.sudoers ]]; then
+            install -D -m 440 /tmp/assets/apt/mungtaengi-updater-check.sudoers /etc/sudoers.d/mungtaengi-updater-check
+        fi
+    }
+    _need_updater_overlay=0
+    [[ "${MUNGTAENGI_APT_OK}" -eq 1 ]] || _need_updater_overlay=1
+    [[ -x /usr/bin/mungtaengi-updater ]] || _need_updater_overlay=1
+    grep -q -- '--autostart' /usr/bin/mungtaengi-updater 2>/dev/null || _need_updater_overlay=1
+    grep -q -- '--with-new-pkgs' /usr/lib/mungtaengi-updater/apply-updates.sh 2>/dev/null || _need_updater_overlay=1
+    [[ -x /usr/lib/mungtaengi-updater/check-updates.sh ]] || _need_updater_overlay=1
+    [[ -f /etc/xdg/autostart/mungtaengi-updater-autostart.desktop ]] || _need_updater_overlay=1
+    [[ -f /etc/sudoers.d/mungtaengi-updater-check ]] || _need_updater_overlay=1
+    if [[ "${_need_updater_overlay}" -eq 1 && -f /tmp/assets/apt/mungtaengi-updater && -f /tmp/assets/apt/mungtaengi-updater-autostart.desktop ]]; then
+        echo "  · mungtaengi-updater 1.0.3 오버레이(로그인 자동 시작 · 1시간 주기 확인 · --with-new-pkgs) 설치"
+        install_mungtaengi_updater_overlay
     fi
+    # 혹시 남아 있을 수 있는 중복 업데이터 오토스타트(다른 파일명) 정리 — 반드시 하나만
+    find /etc/xdg/autostart -maxdepth 1 -type f -name 'mungtaengi-*update*.desktop' ! -name 'mungtaengi-updater-autostart.desktop' -delete 2>/dev/null || true
 
     # 앱 메뉴: 시스템 > 뭉탱이 업데이터 (+ 바탕화면 바로가기)
     if [[ -f /usr/share/applications/mungtaengi-updater.desktop ]]; then
@@ -932,6 +987,36 @@ if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mu
         update-desktop-database -q /usr/share/applications || true
     fi
     chown -R kane:kane /home/kane/Desktop 2>/dev/null || true
+fi
+
+echo "[*] 윈도우 스타일 단축키 · 시작 메뉴 · 휴지통 아이콘 설정"
+# 1) XFCE 기본 단축키(xfce4-keyboard-shortcuts.xml)를 윈도우 표준 단축키로 교체
+#    libxfce4ui-common 이 설치한 기본값 파일을 덮어쓴다. 첫 로그인 때 xfconf 와 xfwm4 가
+#    이 default 값을 사용자 custom 으로 복사해 실제 단축키로 등록한다.
+install -d /etc/xdg/xfce4/xfconf/xfce-perchannel-xml
+if [[ -f /tmp/assets/xfce/xfce4-keyboard-shortcuts.xml ]]; then
+    install -m 644 /tmp/assets/xfce/xfce4-keyboard-shortcuts.xml \
+        /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml
+fi
+# 2) 바탕화면 휴지통(show-trash) · 화면 잠금 기본값
+if [[ -f /tmp/assets/xfce/xfce4-desktop.xml ]]; then
+    install -m 644 /tmp/assets/xfce/xfce4-desktop.xml \
+        /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml
+fi
+if [[ -f /tmp/assets/xfce/xfce4-screensaver.xml ]]; then
+    install -m 644 /tmp/assets/xfce/xfce4-screensaver.xml \
+        /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-screensaver.xml
+fi
+# 3) 시작 메뉴 래퍼 + 단독 Super(윈도우) 키 xcape 오토스타트
+if [[ -f /tmp/assets/xfce/mungtaengi-start-menu ]]; then
+    install -D -m 755 /tmp/assets/xfce/mungtaengi-start-menu /usr/local/bin/mungtaengi-start-menu
+fi
+if [[ -f /tmp/assets/xfce/mungtaengi-xcape ]]; then
+    install -D -m 755 /tmp/assets/xfce/mungtaengi-xcape /usr/local/bin/mungtaengi-xcape
+fi
+mkdir -p /etc/xdg/autostart
+if [[ -f /tmp/assets/xfce/mungtaengi-xcape.desktop ]]; then
+    install -m 644 /tmp/assets/xfce/mungtaengi-xcape.desktop /etc/xdg/autostart/mungtaengi-xcape.desktop
 fi
 
 echo "[*] 미디어/사운드 클립 배치 (겨울배창고, 방음부스)"

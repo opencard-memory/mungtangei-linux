@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# 뭉탱이 시작 메뉴 (윈도우키 단독 · Ctrl+Esc)
+#  1) 패널에 Whisker Menu 가 떠 있으면 Whisker Menu 를 연다 (검색 가능한 윈도우 시작 메뉴 스타일)
+#  2) 없으면 패널의 기본 애플리케이션 메뉴(xfce4-popup-applicationsmenu)를 연다
+#  3) 둘 다 안 되면 앱 파인더를 연다
+# xcape 가 Super_L 단독 누름을 Ctrl+Esc (<Primary>Escape)로 바꿔 이 스크립트를 부른다.
+if command -v xfce4-popup-whiskermenu >/dev/null 2>&1; then
+    if xfce4-popup-whiskermenu >/dev/null 2>&1; then
+        exit 0
+    fi
+fi
+if command -v xfce4-popup-applicationsmenu >/dev/null 2>&1; then
+    if xfce4-popup-applicationsmenu >/dev/null 2>&1; then
+        exit 0
+    fi
+fi
+if command -v xfce4-appfinder >/dev/null 2>&1; then
+    exec xfce4-appfinder --collapsed
+fi
+exit 0

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  뭉탱이 리눅스 — 바탕화면 기본값
+  · 휴지통 아이콘을 바탕화면에 항상 표시한다 (show-trash = true)
+  · 홈 폴더 아이콘도 함께 표시한다 (show-home = true)
+-->
+<channel name="xfce4-desktop" version="1.0">
+  <property name="desktop-icons" type="empty">
+    <property name="file-icons" type="empty">
+      <property name="show-trash" type="bool" value="true"/>
+      <property name="show-home" type="bool" value="true"/>
+    </property>
+  </property>
+</channel>

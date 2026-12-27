@@ -3,20 +3,24 @@
 """뭉탱이 업데이터 (Mungtaengi Updater) — 뭉탱이 리눅스 공식 업데이트 센터.
 
 apt.opencard.uk (뭉탱이 리눅스 APT 저장소)의 패키지 변경사항을 확인하고,
-pkexec(polkit 인증 에이전트 자동 준비)로 `apt-get update && apt-get upgrade` 를 실행하며
-진행 로그를 보여 준다. 인증 에이전트를 쓸 수 없는 환경에서는 Tkinter 비밀번호 창으로
+pkexec(polkit 인증 에이전트 자동 준비)로 `apt-get update && apt-get --with-new-pkgs upgrade` 를
+실행하며 진행 로그를 보여 준다. 인증 에이전트를 쓸 수 없는 환경에서는 Tkinter 비밀번호 창으로
 안전하게 입력받아 `sudo -S` 로 실행한다.
 
-  mungtaengi-updater            GUI 실행
-  mungtaengi-updater --check    터미널에서 변경사항만 확인 (GUI 없이)
-  mungtaengi-updater --version  버전 출력
+  mungtaengi-updater                  GUI 실행
+  mungtaengi-updater --check          터미널에서 변경사항만 확인 (GUI 없이)
+  mungtaengi-updater --autostart      로그인 자동 시작: OOBE 대기 → 창 한 번 → 1시간마다 백그라운드 확인
+  mungtaengi-updater --background-check  백그라운드 확인 1회 실행 (실제로 업데이트가 있으면 알림창)
+  mungtaengi-updater --version        버전 출력
 """
 
 import gzip
+import json
 import os
 import queue
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -25,7 +29,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 APP_NAME = "뭉탱이 업데이터"
 REPO_HOST = "apt.opencard.uk"
@@ -35,10 +39,20 @@ INDEX_URL_GZ = "{0}/dists/{1}/main/binary-amd64/Packages.gz".format(REPO_BASE, S
 INDEX_URL_PLAIN = "{0}/dists/{1}/main/binary-amd64/Packages".format(REPO_BASE, SUITE)
 INRELEASE_URL = "{0}/dists/{1}/InRelease".format(REPO_BASE, SUITE)
 HELPER = "/usr/lib/mungtaengi-updater/apply-updates.sh"
+CHECK_HELPER = "/usr/lib/mungtaengi-updater/check-updates.sh"
 USER_AGENT = "mungtaengi-updater/{0} (Mungtaengi Linux)".format(__version__)
 
 KST = timezone(timedelta(hours=9))
 HTTP_TIMEOUT = 15
+
+# 자동 시작 · 백그라운드 1시간 주기 확인 (v1.0.3)
+BG_CHECK_INTERVAL = 3600
+NOTIFICATION_TIMEOUT_MS = 60000
+OOBE_MARKER_NAMES = ("mungtaengi-lang", "mungtaengi-oobe.done")
+OOBE_PROCESS_HINTS = ("mungtaengi-oobe",)
+OOBE_BINARIES = ("/usr/local/bin/mungtaengi-oobe", "/usr/local/bin/mungtaengi-oobe-session")
+OOBE_WAIT_TIMEOUT = 300.0
+_bg_stop = False
 
 # XFCE 세션에 polkit 인증 에이전트가 없어도 GUI에서 바로 업데이트할 수 있게:
 #  1) 실행 중인 에이전트 확인 → 없으면 설치된 에이전트를 세션에 직접 띄운다
@@ -349,6 +363,531 @@ def fetch_repo_state():
         "changes": changes,
         "fetched_at": datetime.now(KST),
     }
+
+
+# --------------------------------------------------------------------------
+# 자동 시작 · 백그라운드 1시간 주기 업데이트 확인 (v1.0.3)
+# --------------------------------------------------------------------------
+# /etc/xdg/autostart/mungtaengi-updater-autostart.desktop 이 로그인 시
+# `mungtaengi-updater --autostart` 를 실행한다.
+#   1) mungtaengi-oobe(초기 설정 마법사)가 아직 안 끝났으면 끝날 때까지 기다린다
+#      (완료 표시 ~/.config/mungtaengi-lang · ~/.config/mungtaengi-oobe.done, 최대 타임아웃)
+#   2) 업데이터 창을 한 번 띄운다
+#   3) 1시간(3600초)마다 비밀번호 없이(check-updates.sh — polkit allow_active=yes /
+#      sudoers NOPASSWD) apt-get update + 업그레이드 개수를 확인해, 1개 이상이면
+#      [나중에] / [업데이터 열기] 알림창을 띄운다.
+
+def runtime_dir():
+    override = os.environ.get("MUNGTAENGI_RUNTIME_DIR")
+    if override:
+        return override
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isdir(xdg):
+        return xdg
+    return "/tmp"
+
+
+def _uid():
+    return os.getuid() if hasattr(os, "getuid") else 0
+
+
+def autostart_lock_path():
+    return os.path.join(runtime_dir(), "mungtaengi-updater-autostart-{0}.lock".format(_uid()))
+
+
+def gui_pid_path():
+    return os.path.join(runtime_dir(), "mungtaengi-updater-gui-{0}.pid".format(_uid()))
+
+
+def bg_log_path():
+    override = os.environ.get("MUNGTAENGI_BG_LOG")
+    if override:
+        return override
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "mungtaengi-updater", "background.log")
+
+
+def bg_log(msg):
+    line = "[{0}] {1}\n".format(datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST"), msg)
+    path = bg_log_path()
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        try:
+            if os.path.getsize(path) > 256 * 1024:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def oobe_marker_paths():
+    cfg = os.path.join(os.path.expanduser("~"), ".config")
+    return [os.path.join(cfg, name) for name in OOBE_MARKER_NAMES]
+
+
+def oobe_marker_present(paths=None):
+    """OOBE(초기 설정 마법사) 완료 표시 파일이 있는지. 없는 경로 인자는 무시."""
+    for p in (paths if paths is not None else oobe_marker_paths()):
+        if p and os.path.exists(p):
+            return True
+    return False
+
+
+def oobe_installed(binaries=None):
+    for p in (binaries if binaries is not None else OOBE_BINARIES):
+        if p and os.path.exists(p):
+            return True
+    return False
+
+
+def oobe_process_running(hints=None, proc_root="/proc", self_pid=None):
+    """mungtaengi-oobe(또는 oobe-session) 프로세스가 실행 중인지 /proc 에서 확인한다."""
+    hints = OOBE_PROCESS_HINTS if hints is None else hints
+    me = os.getpid() if self_pid is None else self_pid
+    try:
+        pids = os.listdir(proc_root)
+    except OSError:
+        return False
+    for pid in pids:
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        cmd = ""
+        try:
+            with open(os.path.join(proc_root, pid, "cmdline"), "rb") as f:
+                cmd = f.read().decode("utf-8", "replace").replace("\x00", " ")
+        except OSError:
+            pass
+        comm = ""
+        try:
+            with open(os.path.join(proc_root, pid, "comm"), "r", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+        except OSError:
+            pass
+        for h in hints:
+            if h in cmd or comm == h:
+                return True
+    return False
+
+
+def wait_for_oobe(timeout=None, poll=1.0, sleep_fn=time.sleep, clock=time.monotonic,
+                  marker_fn=oobe_marker_present, process_fn=oobe_process_running,
+                  installed_fn=oobe_installed):
+    """OOBE(초기 설정 마법사)가 끝날 때까지 기다린다.
+
+    완료 조건: (OOBE 가 설치돼 있으면 완료 표시 파일이 있음) 그리고 OOBE 프로세스가 없음.
+    반환: True = 완료(또는 OOBE 없음) 확인 후 진행, False = 최대 대기 타임아웃 초과 후 진행.
+    """
+    if timeout is None:
+        raw = os.environ.get("MUNGTAENGI_OOBE_WAIT_TIMEOUT", "")
+        try:
+            timeout = float(raw) if raw != "" else OOBE_WAIT_TIMEOUT
+        except ValueError:
+            timeout = OOBE_WAIT_TIMEOUT
+
+    def ready():
+        if installed_fn() and not marker_fn():
+            return False
+        return not process_fn()
+
+    if ready():
+        return True
+    deadline = clock() + max(0.0, float(timeout))
+    while clock() < deadline:
+        sleep_fn(poll)
+        if ready():
+            return True
+    return False
+
+
+def acquire_lock(path):
+    """PID/잠금 파일(fcntl.flock)을 잡는다. 이미 실행 중이면 None."""
+    import fcntl
+    f = None
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        f = open(path, "a+")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+        return None
+    try:
+        f.seek(0)
+        f.truncate()
+        f.write(str(os.getpid()) + "\n")
+        f.flush()
+    except OSError:
+        pass
+    return f
+
+
+def release_lock(f):
+    if f is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        f.close()
+    except OSError:
+        pass
+
+
+def write_pid_file(path=None):
+    path = path or gui_pid_path()
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()) + "\n")
+        return path
+    except OSError:
+        return None
+
+
+def remove_pid_file(path=None):
+    path = path or gui_pid_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            pid = f.read().strip()
+        if pid == str(os.getpid()):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def is_mungtaengi_updater_pid(pid, proc_root="/proc"):
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as f:
+            cmd = f.read().decode("utf-8", "replace").replace("\x00", " ")
+    except OSError:
+        return False
+    return "mungtaengi-updater" in cmd
+
+
+def gui_running(pid_path=None, proc_root="/proc"):
+    """업데이터 GUI 창이 이미 떠 있는지 (GUI 가 남긴 PID 파일로 판단)."""
+    path = pid_path or gui_pid_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            pid = f.read().strip()
+    except OSError:
+        return False
+    return bool(pid) and pid_alive(pid) and is_mungtaengi_updater_pid(pid, proc_root)
+
+
+def parse_check_output(text):
+    """check-updates.sh 출력(KEY=VALUE 줄)을 dict 로 파싱한다."""
+    info = {"updated": None, "upgradable": 0, "packages": [], "error": ""}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("MUNGTAENGI_CHECK_UPDATE="):
+            info["updated"] = line.split("=", 1)[1].strip()
+        elif line.startswith("MUNGTAENGI_UPGRADABLE="):
+            try:
+                info["upgradable"] = max(0, int(line.split("=", 1)[1].strip()))
+            except ValueError:
+                pass
+        elif line.startswith("MUNGTAENGI_PACKAGE="):
+            name = line.split("=", 1)[1].strip()
+            if name:
+                info["packages"].append(name)
+        elif line.startswith("MUNGTAENGI_CHECK_ERROR="):
+            info["error"] = line.split("=", 1)[1].strip()
+    return info
+
+
+def check_helper_commands():
+    """비밀번호 없이 실행할 수 있는 확인 헬퍼 명령 후보 (root → pkexec → sudo -n)."""
+    if not os.path.exists(CHECK_HELPER):
+        return []
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return [[CHECK_HELPER]]
+    cmds = []
+    pkexec = shutil.which("pkexec")
+    if pkexec:
+        # polkit uk.opencard.mungtaengi.updater.check: allow_active=yes → 인증 창 없이 실행
+        cmds.append([pkexec, CHECK_HELPER])
+    sudo = shutil.which("sudo")
+    if sudo:
+        # /etc/sudoers.d/mungtaengi-updater-check: %sudo NOPASSWD
+        cmds.append([sudo, "-n", "--", CHECK_HELPER])
+    return cmds
+
+
+def run_privileged_check(timeout=120):
+    """비밀번호 없이 apt-get update + 업그레이드 개수를 확인한다. (info, 사용한 명령) 또는 (None, None)."""
+    for cmd in check_helper_commands():
+        try:
+            p = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if p.returncode == 0 and "MUNGTAENGI_UPGRADABLE=" in p.stdout:
+            return parse_check_output(p.stdout), " ".join(cmd)
+    return None, None
+
+
+def notification_summary(upgradable, changes=None):
+    if upgradable == 1:
+        return "업데이트 1개 있음"
+    return "업데이트 {0}개 있음".format(upgradable)
+
+
+def notification_body(info, changes=None, max_list=6):
+    names = list((info or {}).get("packages") or [])
+    lines = []
+    if names:
+        shown = names[:max_list]
+        more = len(names) - len(shown)
+        lines.append(", ".join(shown) + (" 외 {0}개".format(more) if more > 0 else ""))
+    if changes:
+        mine = [c["package"] for c in changes if c.get("kind") == "update"]
+        if mine:
+            extra = len(mine) - 4
+            lines.append("뭉탱이 패키지: " + ", ".join(mine[:4]) + (" 외 {0}개".format(extra) if extra > 0 else ""))
+    lines.append("'업데이터 열기'를 누르면 지금 업데이트할 수 있습니다.")
+    return "\n".join(lines)
+
+
+def send_notify_send(summary, body):
+    """XFCE 알림 데몬이 있으면 배너도 한 번 띄운다 (없거나 실패하면 조용히 넘어감)."""
+    ns = shutil.which("notify-send")
+    if not ns:
+        return False
+    try:
+        subprocess.Popen(
+            [ns, "-a", APP_NAME, "-i", "mungtaengi-updater", "-t", "8000", summary, body],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def spawn_gui_process(extra_args=None):
+    """별도 프로세스로 업데이터 GUI 창을 띄운다 (자동 시작·알림창에서 호출)."""
+    script = os.path.abspath(sys.argv[0])
+    cmd = [sys.executable, script, "--gui"]
+    if extra_args:
+        cmd.extend(extra_args)
+    try:
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        bg_log("GUI 실행 실패: {0}".format(exc))
+        return None
+
+
+def show_update_popup(upgradable, info, changes=None, timeout_ms=None, open_callback=None):
+    """작은 Tkinter 알림창 — [나중에] / [업데이터 열기] 버튼. 띄웠으면 True."""
+    try:
+        import tkinter as tk
+    except Exception:  # noqa: BLE001
+        return False
+    if timeout_ms is None:
+        try:
+            timeout_ms = int(os.environ.get("MUNGTAENGI_NOTIFY_TIMEOUT_MS", str(NOTIFICATION_TIMEOUT_MS)))
+        except ValueError:
+            timeout_ms = NOTIFICATION_TIMEOUT_MS
+    try:
+        root = tk.Tk()
+    except Exception:  # noqa: BLE001
+        return False
+
+    root.title(APP_NAME)
+    root.configure(bg=BG)
+    root.resizable(False, False)
+    try:
+        root.attributes("-topmost", True)
+    except Exception:  # noqa: BLE001
+        pass
+
+    frame = tk.Frame(root, bg=BG, padx=18, pady=14)
+    frame.pack(fill="both", expand=True)
+    wrap = 340
+    tk.Label(frame, text="ㅁ 뭉탱이 업데이터", bg=BG, fg=LILAC,
+             font=("DejaVu Sans", 11, "bold"), anchor="w").pack(fill="x")
+    tk.Label(frame, text=notification_summary(upgradable, changes), bg=BG, fg=CYAN,
+             font=("DejaVu Sans", 14, "bold"), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(8, 4))
+    tk.Label(frame, text=notification_body(info, changes), bg=BG, fg=FG,
+             font=("DejaVu Sans", 10), anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(0, 12))
+
+    btns = tk.Frame(frame, bg=BG)
+    btns.pack(fill="x")
+
+    def open_now(_ev=None):
+        try:
+            root.destroy()
+        finally:
+            cb = open_callback or spawn_gui_process
+            try:
+                cb()
+            except Exception as exc:  # noqa: BLE001
+                bg_log("알림창에서 업데이터 열기 실패: {0}".format(exc))
+
+    def later(_ev=None):
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    tk.Button(btns, text="업데이터 열기", command=open_now, bg=LILAC, fg=BG_DARK,
+              activebackground="#DCCFF2", activeforeground=BG_DARK, relief="flat", bd=0,
+              font=("DejaVu Sans", 10, "bold"), padx=12, pady=6, cursor="hand2").pack(side="right")
+    tk.Button(btns, text="나중에", command=later, bg=BG_PANEL, fg=FG,
+              activebackground="#3A2C55", activeforeground=FG, relief="flat", bd=0,
+              font=("DejaVu Sans", 10, "bold"), padx=12, pady=6, cursor="hand2").pack(side="right", padx=(0, 8))
+
+    root.update_idletasks()
+    try:
+        w = max(380, root.winfo_reqwidth())
+        h = root.winfo_reqheight()
+        sw = root.winfo_screenwidth()
+        x = max(16, sw - w - 28)
+        root.geometry("{0}x{1}+{2}+{3}".format(w, h, x, 56))
+    except Exception:  # noqa: BLE001
+        pass
+    if timeout_ms and timeout_ms > 0:
+        root.after(int(timeout_ms), later)
+    # 로그아웃(종료 신호)이 오면 알림창도 바로 닫는다
+    def _watch_stop():
+        if _bg_stop:
+            later()
+        else:
+            root.after(500, _watch_stop)
+    root.after(500, _watch_stop)
+    try:
+        root.lift()
+        root.focus_force()
+    except Exception:  # noqa: BLE001
+        pass
+    root.mainloop()
+    return True
+
+
+def background_check_once(open_callback=None):
+    """백그라운드 확인 1회: 비밀번호 없이 업데이트 개수 확인 → 있으면 알림창."""
+    info, used = run_privileged_check()
+    if info is None:
+        bg_log("확인 실패: check-updates.sh 를 실행할 수 없습니다 (pkexec/sudo 권한 규칙 확인)")
+        return {"ok": False, "notified": False, "upgradable": 0, "reason": "helper_failed"}
+    if info.get("error"):
+        bg_log("확인 오류: {0}".format(info["error"]))
+        return {"ok": False, "notified": False, "upgradable": 0, "error": info["error"]}
+    n = int(info.get("upgradable") or 0)
+    bg_log("확인 완료 ({0}): 업그레이드 가능 {1}개".format(used or "-", n))
+    if n <= 0:
+        return {"ok": True, "notified": False, "upgradable": 0}
+    if gui_running():
+        bg_log("업데이터 GUI 가 이미 열려 있어 알림은 생략합니다")
+        return {"ok": True, "notified": False, "upgradable": n, "reason": "gui_running"}
+    changes = []
+    try:
+        state = fetch_repo_state()
+        changes = state.get("changes", [])
+    except Exception as exc:  # noqa: BLE001
+        bg_log("저장소 변경사항 조회 실패(알림은 계속): {0}".format(exc))
+    summary = APP_NAME + " — " + notification_summary(n, changes)
+    body = notification_body(info, changes)
+    notify_ok = send_notify_send(summary, body)
+    shown = show_update_popup(n, info, changes, open_callback=open_callback)
+    bg_log("알림: 업데이트 {0}개 · notify-send={1} · Tk 팝업={2}".format(n, notify_ok, shown))
+    return {"ok": True, "notified": bool(shown or notify_ok), "upgradable": n, "changes": len(changes)}
+
+
+def _handle_stop_signal(signum, frame):  # noqa: ARG001
+    global _bg_stop
+    _bg_stop = True
+
+
+def run_autostart():
+    """로그인 자동 시작: OOBE 대기 → 업데이터 창 한 번 → 1시간마다 백그라운드 확인."""
+    global _bg_stop
+    _bg_stop = False
+    lock = acquire_lock(autostart_lock_path())
+    if lock is None:
+        bg_log("자동 시작: 이미 실행 중이라 종료합니다")
+        return 0
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                signal.signal(sig, _handle_stop_signal)
+            except (ValueError, OSError):
+                pass
+        bg_log("자동 시작: 시작 (OOBE 대기)")
+        done = wait_for_oobe()
+        if not done:
+            bg_log("자동 시작: OOBE 대기 시간 초과 — 그대로 진행합니다")
+        if _bg_stop:
+            return 0
+        if not gui_running():
+            bg_log("자동 시작: 업데이터 창을 엽니다")
+            proc = spawn_gui_process()
+            if proc is not None:
+                while proc.poll() is None and not _bg_stop:
+                    time.sleep(1.0)
+        raw = os.environ.get("MUNGTAENGI_BACKGROUND_INTERVAL", "")
+        try:
+            interval = int(raw) if raw != "" else BG_CHECK_INTERVAL
+        except ValueError:
+            interval = BG_CHECK_INTERVAL
+        if interval <= 0:
+            interval = BG_CHECK_INTERVAL
+        bg_log("자동 시작: 백그라운드 확인 루프 시작 ({0}초 간격)".format(interval))
+        while not _bg_stop:
+            end = time.monotonic() + interval
+            while not _bg_stop and time.monotonic() < end:
+                time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+            if _bg_stop:
+                break
+            try:
+                background_check_once()
+            except Exception as exc:  # noqa: BLE001
+                bg_log("백그라운드 확인 예외: {0}".format(exc))
+        bg_log("자동 시작: 종료")
+        return 0
+    finally:
+        release_lock(lock)
 
 
 # --------------------------------------------------------------------------
@@ -753,14 +1292,14 @@ def run_gui():
         def _helper_command(self):
             if os.path.exists(HELPER):
                 return [HELPER]
-            return ["/bin/sh", "-c", "apt-get update && apt-get upgrade -y"]
+            return ["/bin/sh", "-c", "apt-get update && apt-get --with-new-pkgs upgrade -y"]
 
         def start_update(self):
             if self.busy:
                 return
             go = messagebox.askyesno(
                 APP_NAME,
-                "한판 해요!\n\napt-get update && apt-get upgrade 를 실행할까요?\n"
+                "한판 해요!\n\napt-get update && apt-get --with-new-pkgs upgrade 를 실행할까요?\n"
                 "관리자 인증 창(또는 비밀번호 입력 창)이 뜹니다.",
                 parent=self,
             )
@@ -1006,7 +1545,7 @@ def run_gui():
                     APP_NAME,
                     "관리자 권한을 얻지 못했습니다.\n\n"
                     "터미널에서 직접 실행해 주십쇼:\n"
-                    "  sudo apt-get update && sudo apt-get upgrade",
+                    "  sudo apt-get update && sudo apt-get --with-new-pkgs upgrade",
                     parent=self,
                 )
             else:
@@ -1026,7 +1565,11 @@ def run_gui():
             self.destroy()
 
     app = UpdaterApp()
-    app.mainloop()
+    pid_file = write_pid_file()
+    try:
+        app.mainloop()
+    finally:
+        remove_pid_file(pid_file)
     return 0
 
 
@@ -1058,10 +1601,19 @@ def main(argv=None):
         print("mungtaengi-updater " + __version__)
         return 0
     if "--help" in argv or "-h" in argv:
-        print("사용법: mungtaengi-updater [--check] [--version]")
+        print("사용법: mungtaengi-updater [--check | --autostart | --background-check | --gui] [--version]")
         return 0
+    if "--autostart" in argv:
+        # 로그인 자동 시작: OOBE 대기 → 창 한 번 → 1시간마다 백그라운드 확인 (DISPLAY 없어도 동작)
+        return run_autostart()
+    if "--background-check" in argv:
+        res = background_check_once()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if "--check" in argv:
         return run_cli_check()
+    if "--gui" in argv:
+        return run_gui()
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         sys.stderr.write("뭉탱이 업데이터: DISPLAY가 없어 GUI를 열 수 없습니다. 터미널에서는 --check 를 써 주십쇼.\n")
         return 2

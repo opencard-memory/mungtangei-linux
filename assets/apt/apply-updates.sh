@@ -1,6 +1,8 @@
 #!/bin/sh
 # 뭉탱이 업데이터 — 관리자(pkexec) 권한으로 실행되는 업데이트 헬퍼
-# apt-get update && apt-get upgrade 를 실행하고 진행 로그를 그대로 흘려보낸다.
+# apt-get update && apt-get --with-new-pkgs upgrade 를 실행하고 진행 로그를 그대로 흘려보낸다.
+#   --with-new-pkgs: mungtaengi-release 가 새 의존성(Wine·OBS Studio 등)을 끌어올 때
+#   일반 upgrade 처럼 kept back 으로 넘기지 않고 새 패키지까지 함께 설치한다.
 set -u
 
 export DEBIAN_FRONTEND=noninteractive
@@ -30,10 +32,11 @@ if [ "$rc_update" -ne 0 ]; then
     exit "$rc_update"
 fi
 
-echo "== 뭉탱이 업데이터: apt-get upgrade =="
+echo "== 뭉탱이 업데이터: apt-get upgrade (--with-new-pkgs) =="
 run_live apt-get -y \
     -o Dpkg::Options::=--force-confdef \
     -o Dpkg::Options::=--force-confold \
+    --with-new-pkgs \
     upgrade
 rc_upgrade=$?
 if [ "$rc_upgrade" -ne 0 ]; then

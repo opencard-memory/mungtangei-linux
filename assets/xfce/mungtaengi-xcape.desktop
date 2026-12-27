@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Mungtaengi Super Key (xcape)
+Name[ko]=뭉탱이 윈도우키 (xcape)
+Comment=Super(윈도우) 키 단독 누름으로 시작 메뉴 열기
+Comment[en]=Open the start menu by tapping the Super (Windows) key
+Exec=/usr/local/bin/mungtaengi-xcape
+Icon=input-keyboard
+Terminal=false
+Hidden=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

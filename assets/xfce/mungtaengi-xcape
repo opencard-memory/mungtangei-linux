@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# 윈도우 키(Super_L) 단독 누름 → 시작 메뉴
+#
+# XFCE 4.20(libxfce4ui 4.20)에서 Super_L 자체를 단독 바로가기로 잡으면 Super_L 키가
+# 통째로 grab 되어 xfwm4 의 Win+화살표(창 타일링)·Win+D 같은 조합이 먹히지 않는다
+# (xfce/libxfce4ui#136 — 4.21.11 에서나 고쳐짐).
+# 그래서 Super_L 은 단독 바로가기로 등록하지 않고, xcape 가 "Super_L 을 누르고 떼기만 한"
+# 경우에 Ctrl+Esc 를 대신 보내게 한다. Ctrl+Esc 는 <Primary>Escape → mungtaengi-start-menu.
+# Super 를 누른 채 다른 키를 누르면 xcape 는 아무것도 보내지 않으므로 Super+E/화살표 등은
+# 그대로 동작한다.
+if ! command -v xcape >/dev/null 2>&1; then
+    exit 0
+fi
+# 이전 세션에서 남은 xcape 정리
+pkill -x xcape >/dev/null 2>&1 || true
+# X 디스플레이가 아직 안 떴으면 잠깐 기다린다 (보통 세션 오토스타트 시점엔 이미 떠 있음)
+for _ in $(seq 1 40); do
+    [ -n "${DISPLAY:-}" ] && break
+    sleep 0.25
+done
+exec xcape -e 'Super_L=Control_L|Escape'

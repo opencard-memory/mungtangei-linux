@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Mungtaengi Linux</vendor>
+  <vendor_url>https://apt.opencard.uk/</vendor_url>
+
+  <action id="uk.opencard.mungtaengi.updater.check">
+    <description>뭉탱이 리눅스 백그라운드 업데이트 확인</description>
+    <description xml:lang="en">Check Mungtaengi Linux updates in background</description>
+    <message>백그라운드에서 업데이트를 확인하려면 관리자 권한이 필요합니다.</message>
+    <message xml:lang="en">Administrator privileges are required to check for updates in the background.</message>
+    <icon_name>mungtaengi-updater</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/mungtaengi-updater/check-updates.sh</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

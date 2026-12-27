@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=뭉탱이 업데이터 (자동 시작)
+Name[en]=Mungtaengi Updater (autostart)
+Comment=로그인 시 뭉탱이 업데이터를 한 번 열고, 1시간마다 업데이트를 확인해 알려 줍니다
+Comment[en]=Opens Mungtaengi Updater at login and checks for updates every hour
+Exec=/usr/bin/mungtaengi-updater --autostart
+Icon=mungtaengi-updater
+Terminal=false
+Hidden=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2
