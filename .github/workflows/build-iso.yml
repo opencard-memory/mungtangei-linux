@@ -1,85 +1,47 @@
 name: Build Mungtaengi Linux ISO
 
 on:
-  # Actions 탭에서 수동 실행: ISO 빌드 + artifact 업로드
   workflow_dispatch:
-  # v* 태그 푸시: ISO 빌드 + artifact 업로드 + GitHub Release에 ISO·체크섬 첨부
-  push:
-    tags:
-      - 'v*'
 
 permissions:
-  contents: write
-
-concurrency:
-  group: build-iso-${{ github.ref }}
-  cancel-in-progress: false
+  actions: read
+  contents: read
 
 jobs:
-  build:
+  recompress:
+    name: Recompress existing ISO #6
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
-
+    timeout-minutes: 45
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Free disk space (Ubuntu runner)
-        run: |
-          echo "== Disk usage before =="
-          df -h /
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/powershell \
-            /usr/share/swift \
-            /usr/lib/jvm \
-            /usr/local/.ghcup \
-            /usr/local/lib/node_modules \
-            /opt/microsoft \
-            /usr/local/share/chromium \
-            /opt/google \
-            /usr/local/share/edge \
-            /usr/share/chrome 2>/dev/null || true
-          sudo apt-get purge -y --auto-remove '^azure-.*' '^google-.*' '^php.*' '^mongodb-.*' '^mysql-.*' 2>/dev/null || true
-          sudo docker image prune --all --force 2>/dev/null || true
-          sudo swapoff -a 2>/dev/null || true
-          sudo rm -f /mnt/swapfile
-          echo "== Disk usage after =="
-          df -h /
-
-      - name: Syntax check
-        run: |
-          bash -n build.sh chroot-setup.sh
-          python3 -m py_compile assets/mungtaengi-oobe.py
-          echo "Syntax OK"
-
-      - name: Build ISO
-        run: |
-          set -euo pipefail
-          sudo ./build.sh
-          ls -lh mungtaengi-linux-amd64.iso
-          sha256sum mungtaengi-linux-amd64.iso | tee mungtaengi-linux-amd64.iso.sha256
-
-      - name: Upload ISO artifact
-        uses: actions/upload-artifact@v4
+      - name: Download original ISO artifact
+        uses: actions/download-artifact@v4
         with:
           name: mungtaengi-linux-amd64-iso
-          path: |
-            mungtaengi-linux-amd64.iso
-            mungtaengi-linux-amd64.iso.sha256
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-
-      - name: Create GitHub Release and upload ISO (tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+          run-id: 52054415641
+          github-token: ${{ github.token }}
+          path: original
+      - name: Verify and recompress original ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd original
+          iso=mungtaengi-linux-amd64.iso
+          sha256sum -c "$iso.sha256"
+          original_size=$(stat -c %s "$iso")
+          xz -9e -T1 -k "$iso"
+          xz -t "$iso.xz"
+          test "$(xz -dc "$iso.xz" | sha256sum | cut -d " " -f1)" = "$(sha256sum "$iso" | cut -d " " -f1)"
+          compressed_size=$(stat -c %s "$iso.xz")
+          sha256sum "$iso.xz" > "$iso.xz.sha256"
+          printf "Original ISO: %s bytes\nCompressed ISO: %s bytes\n" "$original_size" "$compressed_size" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified XZ ISO
+        uses: actions/upload-artifact@v4
         with:
-          files: |
-            mungtaengi-linux-amd64.iso
-            mungtaengi-linux-amd64.iso.sha256
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') || contains(github.ref_name, 'rc') }}
+          name: mungtaengi-linux-amd64-iso-xz
+          path: |
+            original/mungtaengi-linux-amd64.iso.xz
+            original/mungtaengi-linux-amd64.iso.xz.sha256
+            original/mungtaengi-linux-amd64.iso.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
