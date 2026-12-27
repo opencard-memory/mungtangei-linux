@@ -1,0 +1,340 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""뭉탱이 UAC (mungtaengi-uac) — Windows 사용자 계정 컨트롤 스타일 동의 창.
+
+  mungtaengi-uac --cmd "명령" [--title T] [--app A] [--publisher P] [--message M]
+        동의 창([예]/[아니요])을 띄우고 [예]면 명령을 실행한다. 거부 시 exit 1, 실행 시 명령의 종료 코드.
+  mungtaengi-uac --confirm [--cmd "명령문자열"] ...
+        [예]/[아니요] 확인만 받는다. [예] exit 0, [아니요] exit 1.
+  mungtaengi-uac --askpass [sudo 프롬프트]
+        SUDO_ASKPASS 규격. UAC 스타일 창에 비밀번호 입력란을 띄워 [예]면 비밀번호를 stdout으로 출력(exit 0),
+        [아니요]면 exit 1. (sudo 가 SUDO_ASKPASS 로 호출)
+  mungtaengi-uac --version | --help
+
+sudo 래퍼: /etc/profile.d/mungtaengi-uac.sh · askpass 도우미: /usr/lib/mungtaengi-uac/sudo-askpass
+"""
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+VERSION = "1.0.0"
+DEFAULT_TITLE = "사용자 계정 컨트롤"
+DEFAULT_PUBLISHER = "Mungtaengi Linux"
+DEFAULT_APP = "mungtaengi-uac"
+
+BLUE = "#0067c0"
+BLUE_DARK = "#005a9e"
+AMBER = "#b26a00"
+INK = "#1b1f27"
+MUTED = "#5c6675"
+PANEL = "#ffffff"
+BAR = "#f3f3f3"
+LINE = "#d9dee8"
+
+HELP = """사용법:
+  mungtaengi-uac --cmd "명령" [--title 제목] [--app 앱이름] [--publisher 게시자] [--message 안내]
+      Windows UAC 스타일 동의 창을 띄우고 [예]면 명령을 실행합니다. [아니요]면 exit 1.
+  mungtaengi-uac --confirm [--cmd "명령"] ...
+      [예]/[아니요] 확인만 받습니다. [예] exit 0, [아니요] exit 1.
+  mungtaengi-uac --askpass [프롬프트]
+      SUDO_ASKPASS 규격 — 비밀번호를 입력받아 [예]면 stdout으로 출력합니다.
+  mungtaengi-uac --version | --help
+
+종료 코드: 0 허용/성공 · 1 거부/오류(또는 --cmd 명령의 종료 코드)
+"""
+
+
+def parse_args(argv: list[str]) -> dict:
+    opts = {
+        "askpass": False, "confirm": False, "cmd": None, "title": DEFAULT_TITLE,
+        "app": None, "publisher": None, "message": None, "password": None,
+        "version": False, "help": False, "prompt": [], "no_banner_icon": False,
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--askpass":
+            opts["askpass"] = True
+        elif a == "--confirm":
+            opts["confirm"] = True
+        elif a == "--version":
+            opts["version"] = True
+        elif a in ("--help", "-h"):
+            opts["help"] = True
+        elif a in ("--cmd", "--title", "--app", "--publisher", "--message", "--password-mode"):
+            if i + 1 >= len(argv):
+                raise SystemExit(f"mungtaengi-uac: {a} 값이 필요합니다")
+            key = a[2:].replace("-", "_")
+            if key == "password_mode":
+                key = "password"
+            opts[key] = argv[i + 1]
+            i += 1
+        elif a == "--no-password":
+            opts["password"] = "no"
+        elif a == "--force-password":
+            opts["password"] = "yes"
+        elif a == "--":
+            opts["prompt"].extend(argv[i + 1:])
+            break
+        elif a.startswith("-"):
+            raise SystemExit(f"mungtaengi-uac: 알 수 없는 옵션 {a}")
+        else:
+            opts["prompt"].append(a)
+        i += 1
+    return opts
+
+
+def _askpass_question(prompt_text: str) -> tuple[str, bool]:
+    """sudo 프롬프트에서 재시도(비밀번호 오류) 여부를 판별한다."""
+    low = prompt_text.lower()
+    retry = ("sorry" in low) or ("try again" in low) or ("다시" in prompt_text) or ("incorrect" in low)
+    return prompt_text, retry
+
+
+def run_dialog(opts: dict) -> int:
+    try:
+        import tkinter as tk
+        from tkinter import font as tkfont
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"mungtaengi-uac: Tkinter를 사용할 수 없습니다: {exc}\n")
+        return 1
+
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        sys.stderr.write("mungtaengi-uac: 그래픽 화면(DISPLAY)이 없어 동의 창을 띄울 수 없습니다.\n")
+        return 1
+
+    mode = "askpass" if opts["askpass"] else ("confirm" if opts["confirm"] else "cmd")
+    prompt_text = " ".join(opts["prompt"]).strip()
+
+    # 표시 값 결정
+    if mode == "askpass":
+        title = opts["title"] if opts["title"] != DEFAULT_TITLE else DEFAULT_TITLE
+        question = "이 명령이 디바이스를 변경할 수 있도록 허용하시겠어요?"
+        app_name = opts["app"] or "sudo"
+        publisher = opts["publisher"] if opts["publisher"] is not None else DEFAULT_PUBLISHER
+        cmd_display = opts["cmd"] or os.environ.get("MUNGTAENGI_UAC_CMD", "")
+        need_password = opts["password"] != "no"
+        detail = prompt_text or "sudo 비밀번호"
+        retry = False
+        if prompt_text:
+            _, retry = _askpass_question(prompt_text)
+    else:
+        title = opts["title"]
+        question = opts["message"] or "이 앱이 디바이스를 변경할 수 있도록 허용하시겠어요?"
+        app_name = opts["app"] or DEFAULT_APP
+        if opts["publisher"] is not None:
+            publisher = opts["publisher"]
+        else:
+            publisher = DEFAULT_PUBLISHER
+        cmd_display = opts["cmd"] or ""
+        need_password = opts["password"] == "yes"
+        detail = ""
+        retry = False
+        if not opts["app"] and cmd_display:
+            first = cmd_display.strip().split()[0] if cmd_display.strip() else ""
+            app_name = os.path.basename(first) or DEFAULT_APP
+
+    # ---- 창 만들기 ----
+    root = tk.Tk()
+    root.title(title)
+    root.configure(bg=PANEL)
+    root.resizable(False, False)
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+
+    families = set(tkfont.families(root))
+    fam = next((f for f in ("Noto Sans CJK KR", "Noto Sans KR", "NanumGothic", "Malgun Gothic", "DejaVu Sans") if f in families), "TkDefaultFont")
+    f_title = (fam, 16, "bold")
+    f_q = (fam, 11)
+    f_base = (fam, 10)
+    f_small = (fam, 9)
+    f_bold = (fam, 10, "bold")
+    f_mono = ("DejaVu Sans Mono", 9)
+    f_app = (fam, 15, "bold")
+
+    W = 560
+    # 상단 배너: 파란색(신뢰된 게시자) / 노란색(알 수 없는 게시자)
+    trusted = bool(publisher) and publisher not in ("알 수 없는 게시자", "Unknown", "unknown")
+    banner_bg = BLUE if trusted else AMBER
+    banner = tk.Canvas(root, width=W, height=92, bg=banner_bg, highlightthickness=0)
+    banner.pack(fill="x")
+
+    def draw_banner_icon():
+        # 방패 아이콘 (노란 테두리 + 흰 방패)
+        s = 46
+        x0, y0 = 22, 22
+        pts = [(x0 + s * .5, y0), (x0 + s * .9, y0 + s * .14), (x0 + s * .9, y0 + s * .5),
+               (x0 + s * .5, y0 + s * .92), (x0 + s * .1, y0 + s * .5), (x0 + s * .1, y0 + s * .14)]
+        banner.create_polygon(pts, fill="#ffd54f" if trusted else "#fff1c2", outline="#ffffff", width=2)
+        banner.create_polygon([(x0 + s * .5, y0 + s * .16), (x0 + s * .78, y0 + s * .25), (x0 + s * .78, y0 + s * .5),
+                               (x0 + s * .5, y0 + s * .76), (x0 + s * .22, y0 + s * .5), (x0 + s * .22, y0 + s * .25)],
+                              fill=banner_bg, outline="")
+        banner.create_line(x0 + s * .34, y0 + s * .48, x0 + s * .46, y0 + s * .6, x0 + s * .67, y0 + s * .37,
+                           fill="#ffffff", width=4, capstyle="round", joinstyle="round")
+
+    draw_banner_icon()
+    banner.create_text(86, 34, anchor="w", text=title, fill="#ffffff", font=f_title)
+    banner.create_text(86, 66, anchor="w", text=question, fill="#ffffff", font=f_q)
+
+    body = tk.Frame(root, bg=PANEL)
+    body.pack(fill="both", expand=True, padx=24, pady=(16, 10))
+
+    # 앱 이름 + 게시자
+    row1 = tk.Frame(body, bg=PANEL)
+    row1.pack(fill="x")
+    tk.Label(row1, text=app_name, font=f_app, bg=PANEL, fg=INK).pack(anchor="w")
+    tk.Label(row1, text=f"게시자: {publisher}" if trusted else f"게시자: {publisher} (알 수 없는 게시자)", font=f_small, bg=PANEL, fg=MUTED if trusted else AMBER).pack(anchor="w", pady=(0, 4))
+
+    sep = tk.Frame(body, bg=LINE, height=1)
+    sep.pack(fill="x", pady=8)
+
+    if cmd_display:
+        tk.Label(body, text="명령줄:" if mode != "askpass" else "요청한 명령:", font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w")
+        cmd_box = tk.Label(body, text=cmd_display if len(cmd_display) <= 420 else cmd_display[:417] + "…",
+                           font=f_mono, bg="#f3f5f9", fg=INK, justify="left", anchor="w", wraplength=W - 56, padx=8, pady=6)
+        cmd_box.pack(fill="x", pady=(2, 8))
+
+    if opts["message"] and mode != "confirm":
+        tk.Label(body, text=opts["message"], font=f_base, bg=PANEL, fg=INK, wraplength=W - 56, justify="left").pack(anchor="w", pady=(0, 6))
+
+    entry = None
+    err_lbl = None
+    if need_password:
+        tk.Label(body, text="비밀번호" if mode == "askpass" else "비밀번호 (필요한 경우)", font=f_bold, bg=PANEL, fg=INK).pack(anchor="w", pady=(4, 2))
+        efr = tk.Frame(body, bg="#ffffff", highlightbackground="#8a94a6", highlightthickness=1)
+        efr.pack(fill="x")
+        entry = tk.Entry(efr, font=(fam, 11), bg="#ffffff", fg=INK, relief="flat", show="●", highlightthickness=0, bd=0)
+        entry.pack(fill="x", padx=8, pady=6)
+        if retry:
+            err_lbl = tk.Label(body, text="비밀번호가 올바르지 않아요 ㅋㅋ 다시 입력해 주세요.", font=f_small, bg=PANEL, fg="#c50f1f")
+            err_lbl.pack(anchor="w", pady=(4, 0))
+        else:
+            tk.Label(body, text=detail or "비밀번호를 입력하고 [예]를 누르세요.", font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w", pady=(4, 0))
+
+    # 하단 버튼 바
+    bottom = tk.Frame(root, bg=BAR, width=W, height=58)
+    bottom.pack(fill="x")
+    bottom.pack_propagate(False)
+
+    result = {"answer": "no", "password": ""}
+
+    def approve(_ev=None):
+        if need_password and entry is not None:
+            pw = entry.get()
+            if pw == "":
+                if err_lbl is not None:
+                    err_lbl.configure(text="비밀번호를 입력해 주세요.")
+                else:
+                    lbl = tk.Label(body, text="비밀번호를 입력해 주세요.", font=f_small, bg=PANEL, fg="#c50f1f")
+                    lbl.pack(anchor="w", pady=(4, 0))
+                entry.focus_set()
+                return
+            result["password"] = pw
+        result["answer"] = "yes"
+        root.destroy()
+
+    def deny(_ev=None):
+        result["answer"] = "no"
+        root.destroy()
+
+    yes_btn = tk.Button(bottom, text="예", command=approve, font=f_bold, bg=BLUE, fg="white", activebackground=BLUE_DARK,
+                        activeforeground="white", relief="flat", bd=0, width=11, pady=6, cursor="hand2", highlightthickness=0)
+    yes_btn.pack(side="right", padx=(8, 16), pady=12)
+    no_btn = tk.Button(bottom, text="아니요", command=deny, font=f_bold, bg="#ffffff", fg=INK, activebackground="#e8ebf1",
+                       relief="flat", bd=0, width=11, pady=6, cursor="hand2",
+                       highlightbackground="#b7c0cf", highlightthickness=1)
+    no_btn.pack(side="right", padx=(0, 8), pady=12)
+
+    root.bind("<Return>", approve)
+    root.bind("<Escape>", deny)
+    root.protocol("WM_DELETE_WINDOW", deny)
+
+    # 크기 고정 후 화면 중앙 배치 (내용에 맞춰 높이 계산)
+    root.update_idletasks()
+    h = max(root.winfo_reqheight(), 330 if need_password else 310)
+    root.geometry(f"{W}x{h}")
+    try:
+        sx = root.winfo_screenwidth()
+        sy = root.winfo_screenheight()
+        x = max(0, (sx - W) // 2)
+        y = max(0, (sy - h) // 3)
+        root.geometry(f"{W}x{h}+{x}+{y}")
+    except Exception:
+        pass
+
+    def focus_later():
+        try:
+            root.lift()
+            root.attributes("-topmost", True)
+            root.focus_force()
+            if entry is not None:
+                entry.focus_set()
+            else:
+                yes_btn.focus_set()
+        except Exception:
+            pass
+
+    root.after(60, focus_later)
+    root.after(350, lambda: _lower_topmost(root))
+    try:
+        root.grab_set()
+    except Exception:
+        pass
+    root.mainloop()
+
+    if result["answer"] != "yes":
+        return 1
+
+    if mode == "askpass":
+        # 비밀번호만 stdout 으로 (개행 포함) — 다른 출력 금지
+        sys.stdout.write(result["password"] + "\n")
+        sys.stdout.flush()
+        return 0
+    if mode == "confirm":
+        return 0
+    # mode == "cmd": 허용한 명령 실행
+    cmd = opts["cmd"]
+    if not cmd:
+        return 0
+    try:
+        proc = subprocess.run(["/bin/sh", "-c", cmd])
+        return proc.returncode
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"mungtaengi-uac: 명령 실행 실패: {exc}\n")
+        return 1
+
+
+def _lower_topmost(root):
+    try:
+        root.attributes("-topmost", False)
+    except Exception:
+        pass
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        opts = parse_args(argv)
+    except SystemExit as exc:
+        sys.stderr.write(str(exc) + "\n")
+        return 2
+    if opts["version"]:
+        print(f"mungtaengi-uac {VERSION}")
+        return 0
+    if opts["help"]:
+        print(HELP)
+        return 0
+    if not (opts["askpass"] or opts["confirm"] or opts["cmd"]):
+        sys.stderr.write(HELP)
+        return 2
+    return run_dialog(opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=뭉탱이 Defender
+Name[en]=Mungtaengi Defender
+GenericName=보안 센터
+Comment=뭉탱이 리눅스 보안 센터 — 바이러스 및 위협 방지, 정의 업데이트, 격리소
+Exec=/usr/bin/mungtaengi-defender
+Icon=mungtaengi-defender
+Terminal=false
+Categories=System;Security;Utility;
+Keywords=security;antivirus;defender;mungtaengi;clover;보안;바이러스;방어;
+StartupNotify=true
+StartupWMClass=MungtaengiDefender

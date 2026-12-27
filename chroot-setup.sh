@@ -926,13 +926,13 @@ if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mu
 
     # 공식 저장소(apt.opencard.uk)에서 서명 검증을 거쳐 패키지로 설치 (성공하면 dpkg 등록됨)
     MUNGTAENGI_APT_OK=0
-    echo "  · apt.opencard.uk 저장소로 mungtaengi-archive-keyring · mungtaengi-release · mungtaengi-updater 설치 시도"
+    echo "  · apt.opencard.uk 저장소로 mungtaengi-archive-keyring · mungtaengi-release · mungtaengi-updater · mungtaengi-defender 설치 시도"
     if apt-get update -qq \
             -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/mungtaengi.sources \
             -o Dir::Etc::sourceparts=- \
             -o APT::Get::List-Cleanup=0 && \
        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            mungtaengi-archive-keyring mungtaengi-release mungtaengi-updater; then
+            mungtaengi-archive-keyring mungtaengi-release mungtaengi-updater mungtaengi-defender; then
         MUNGTAENGI_APT_OK=1
     fi
 
@@ -980,6 +980,44 @@ if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mu
         cp -f /usr/share/applications/mungtaengi-updater.desktop /home/kane/Desktop/
         chmod +x /etc/skel/Desktop/mungtaengi-updater.desktop /home/kane/Desktop/mungtaengi-updater.desktop
     fi
+
+    # 뭉탱이 Defender(보안 센터) + mungtaengi-uac(사용자 계정 컨트롤) 오버레이 보장
+    #   · apt.opencard.uk 패키지(mungtaengi-defender 1.0.0+)가 설치되면 그 패키지가
+    #     /usr/bin/mungtaengi-defender · /usr/bin/mungtaengi-uac · /usr/lib/mungtaengi-uac/sudo-askpass ·
+    #     /etc/profile.d/mungtaengi-uac.sh · 클로버 방패 아이콘 · /etc/bash.bashrc UAC 래퍼 연결(postinst)을 담당한다.
+    #   · 저장소에 닿지 못한 오프라인 빌드에서만 assets/apt/ 오버레이로 같은 파일을 채워 넣는다.
+    install_mungtaengi_defender_overlay() {
+        install -D -m 755 /tmp/assets/apt/mungtaengi-defender /usr/bin/mungtaengi-defender
+        install -D -m 755 /tmp/assets/apt/mungtaengi-uac /usr/bin/mungtaengi-uac
+        install -D -m 755 /tmp/assets/apt/mungtaengi-uac-sudo-askpass /usr/lib/mungtaengi-uac/sudo-askpass
+        install -D -m 644 /tmp/assets/apt/mungtaengi-uac.sh /etc/profile.d/mungtaengi-uac.sh
+        install -D -m 644 /tmp/assets/apt/mungtaengi-defender.desktop /usr/share/applications/mungtaengi-defender.desktop
+        install -D -m 644 /tmp/assets/apt/mungtaengi-defender.svg /usr/share/icons/hicolor/scalable/apps/mungtaengi-defender.svg
+    }
+    _need_defender_overlay=0
+    [[ "${MUNGTAENGI_APT_OK}" -eq 1 ]] || _need_defender_overlay=1
+    [[ -x /usr/bin/mungtaengi-defender ]] || _need_defender_overlay=1
+    [[ -x /usr/bin/mungtaengi-uac ]] || _need_defender_overlay=1
+    [[ -x /usr/lib/mungtaengi-uac/sudo-askpass ]] || _need_defender_overlay=1
+    [[ -f /etc/profile.d/mungtaengi-uac.sh ]] || _need_defender_overlay=1
+    [[ -f /usr/share/applications/mungtaengi-defender.desktop ]] || _need_defender_overlay=1
+    if [[ "${_need_defender_overlay}" -eq 1 && -f /tmp/assets/apt/mungtaengi-defender && -f /tmp/assets/apt/mungtaengi-uac ]]; then
+        echo "  · mungtaengi-defender 1.0.0 오버레이(보안 센터 · mungtaengi-uac) 설치"
+        install_mungtaengi_defender_overlay
+    fi
+    chmod 755 /usr/bin/mungtaengi-defender /usr/bin/mungtaengi-uac /usr/lib/mungtaengi-uac/sudo-askpass 2>/dev/null || true
+    # 비로그인 대화형 bash(XFCE 터미널 기본)에도 UAC sudo 래퍼 연결 — 패키지 postinst 와 같은 블록, 중복 방지
+    if [[ -f /etc/profile.d/mungtaengi-uac.sh && -f /etc/bash.bashrc ]] && ! grep -q "mungtaengi-uac.sh" /etc/bash.bashrc; then
+        printf '\n# >>> mungtaengi-uac >>>\n[ -r /etc/profile.d/mungtaengi-uac.sh ] && . /etc/profile.d/mungtaengi-uac.sh\n# <<< mungtaengi-uac <<<\n' >> /etc/bash.bashrc || true
+    fi
+    # 앱 메뉴: 시스템 > 뭉탱이 Defender (+ 바탕화면 바로가기, Icon=mungtaengi-defender 클로버 방패)
+    if [[ -f /usr/share/applications/mungtaengi-defender.desktop ]]; then
+        mkdir -p /etc/skel/Desktop /home/kane/Desktop
+        cp -f /usr/share/applications/mungtaengi-defender.desktop /etc/skel/Desktop/
+        cp -f /usr/share/applications/mungtaengi-defender.desktop /home/kane/Desktop/
+        chmod +x /etc/skel/Desktop/mungtaengi-defender.desktop /home/kane/Desktop/mungtaengi-defender.desktop
+    fi
+
     if [[ -f /usr/share/icons/hicolor/scalable/apps/mungtaengi-updater.svg ]] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
     fi

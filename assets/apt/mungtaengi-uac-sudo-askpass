@@ -1,0 +1,6 @@
+#!/bin/sh
+# /usr/lib/mungtaengi-uac/sudo-askpass — SUDO_ASKPASS 도우미
+# sudo 가 비밀번호를 물을 때 mungtaengi-uac --askpass 로 위임한다.
+#   · [예] + 비밀번호 입력 → 비밀번호를 stdout 으로 (exit 0)
+#   · [아니요] / 닫기     → exit 1
+exec /usr/bin/mungtaengi-uac --askpass "$@"

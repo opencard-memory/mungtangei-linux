@@ -1,0 +1,2580 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""뭉탱이 Defender (Mungtaengi Defender) — 뭉탱이 리눅스 기본 보안 앱.
+
+Windows 보안(Windows Defender) 스타일의 보안 센터 GUI + CLI.
+
+  mungtaengi-defender                          GUI 보안 센터 실행
+  mungtaengi-defender --quick                  빠른 검사
+  mungtaengi-defender --full                   전체 검사
+  mungtaengi-defender --scan <경로>            폴더/파일 지정 검사
+  mungtaengi-defender --update-defs            정의 업데이트 (defender.opencard.uk)
+  mungtaengi-defender --status                 상태 요약
+  mungtaengi-defender --version                버전
+  mungtaengi-defender --quarantine-list        격리소 목록
+  mungtaengi-defender --restore <id> [경로]    격리 항목 복원
+  mungtaengi-defender --delete <id>            격리 항목 영구 삭제
+
+종료 코드: 0 정상/깨끗함 · 2 위협 발견 · 1 오류/거부
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as _dt
+import hashlib
+import http.client
+import json
+import os
+import platform as _platform
+import random
+import re
+import shlex
+import shutil
+import socket
+import ssl
+import stat as _stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zlib
+
+# ---------------------------------------------------------------------------
+# 상수
+# ---------------------------------------------------------------------------
+APP_ID = "mungtaengi-defender"
+APP_NAME = "뭉탱이 Defender"
+APP_NAME_EN = "Mungtaengi Defender"
+APP_TITLE = f"{APP_NAME} — 보안 센터"
+VERSION = "1.0.0"
+DEFAULT_API_BASE = "https://defender.opencard.uk"
+UAC_BIN = os.environ.get("MUNGTAENGI_UAC_BIN", "/usr/bin/mungtaengi-uac")
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_THREAT = 2
+
+CONTENT_SCAN_LIMIT = 2 * 1024 * 1024       # 내용 패턴 검사 최대 크기 (2 MiB)
+DEFAULT_MAX_FILE_SIZE = 256 * 1024 * 1024  # 해시 검사 최대 크기 (256 MiB)
+REALTIME_MAX_FILE_SIZE = 64 * 1024 * 1024  # 실시간 감시 최대 크기
+CLOUD_MAX_LOOKUPS_PER_SCAN = 256           # 한 검사에서 클라우드 평판 조회 최대 횟수 (대량 스캔 보호)
+CLOUD_LOOKUP_TIMEOUT = 4.0                 # 클라우드 조회 타임아웃(초)
+CLOUD_LOOKUP_WORKERS = 8                   # 병렬 클라우드 조회 워커
+CLOUD_CACHE_TTL_CLEAN = 24 * 3600          # clean 판정 디스크 캐시 24시간
+CLOUD_CACHE_TTL_THREAT = 7 * 86400         # 악성/의심 판정 디스크 캐시 7일
+
+EICAR_STRING = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+EICAR_SHA256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+
+QUICK_PATHS = ["~/Downloads", "~/Desktop", "/tmp", "~/.local/bin"]
+SYSTEM_SCAN_PATHS = ["/etc", "/opt", "/usr/local", "/var/tmp"]
+FULL_SKIP_DIRS = {
+    "/proc", "/sys", "/dev", "/run", "/snap", "/boot/efi",
+    "/var/lib/docker", "/var/lib/containerd", "/var/lib/snapd",
+    "/var/lib/mungtaengi-apt", "/var/cache/apt", "/var/lib/apt/lists",
+}
+EXEC_EXTS = {
+    ".exe", ".msi", ".appimage", ".run", ".desktop", ".scr", ".com", ".bat", ".cmd", ".ps1",
+}
+SEVERITY_RANK = {"critical": 5, "high": 4, "medium": 3, "low": 2, "test": 1, "unknown": 0}
+SEVERITY_KO = {"critical": "치명적", "high": "높음", "medium": "보통", "low": "낮음", "test": "테스트", "unknown": "알 수 없음"}
+VERDICT_KO = {"malicious": "악성", "suspicious": "의심", "clean": "안전"}
+
+SAFE_PHRASES = [
+    "어머, 지금은 아무 문제 없어요 ㅋㅋ",
+    "뭉탱이들이 열심히 지키고 있어요 ㅋㅋ",
+    "안심하세요 ㅋㅋ 오늘도 평화롭습니다",
+    "정상이다! ㅋㅋ 아무 일도 없었어",
+]
+THREAT_PHRASES = [
+    "어머! 이건 위험해요 ㅋㅋ 얼른 조치해요",
+    "어머나, 요놈 좀 보소 ㅋㅋ",
+    "이건 못 참지 ㅋㅋ 뭉탱이 출동!",
+    "위협 발견! ㅋㅋ 지금 조치가 필요해요",
+]
+SCAN_DONE_PHRASES = ["다 뒤져봤다 ㅋㅋ", "싹 훑어봤어요 ㅋㅋ", "정밀하게 살펴봤습니다 ㅋㅋ"]
+
+DEFAULT_CONFIG = {
+    "realtime_protection": True,
+    "cloud_protection": True,
+    "auto_sample_submission": True,
+    "exclusions": {"paths": [], "extensions": []},
+    "last_scan": None,
+}
+
+
+# ---------------------------------------------------------------------------
+# 유틸
+# ---------------------------------------------------------------------------
+def now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local_str(iso: str | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    if not iso:
+        return "—"
+    try:
+        s = iso.replace("Z", "+00:00")
+        d = _dt.datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=_dt.timezone.utc)
+        return d.astimezone().strftime(fmt)
+    except Exception:
+        return str(iso)
+
+
+def api_base() -> str:
+    return os.environ.get("MUNGTAENGI_DEFENDER_API", DEFAULT_API_BASE).rstrip("/")
+
+
+def get_data_dir() -> "os.PathLike | str":
+    env = os.environ.get("MUNGTAENGI_DEFENDER_HOME")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = os.path.abspath(os.path.expanduser(xdg)) if xdg else os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, APP_ID)
+
+
+def sig_path() -> str:
+    return os.path.join(get_data_dir(), "signatures.json")
+
+
+def config_path() -> str:
+    return os.path.join(get_data_dir(), "config.json")
+
+
+def history_path() -> str:
+    return os.path.join(get_data_dir(), "history.json")
+
+
+def quarantine_dir() -> str:
+    return os.path.join(get_data_dir(), "quarantine")
+
+
+def ensure_dir(path: str) -> None:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+
+
+def atomic_write_json(path: str, obj) -> None:
+    ensure_dir(os.path.dirname(path))
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_json(path: str, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    raw = load_json(config_path(), None)
+    if isinstance(raw, dict):
+        for k in ("realtime_protection", "cloud_protection", "auto_sample_submission"):
+            if isinstance(raw.get(k), bool):
+                cfg[k] = raw[k]
+        exc = raw.get("exclusions")
+        if isinstance(exc, dict):
+            cfg["exclusions"]["paths"] = [str(p) for p in exc.get("paths", []) if isinstance(p, str)]
+            cfg["exclusions"]["extensions"] = [str(e) for e in exc.get("extensions", []) if isinstance(e, str)]
+        if isinstance(raw.get("last_scan"), dict):
+            cfg["last_scan"] = raw["last_scan"]
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    atomic_write_json(config_path(), cfg)
+
+
+def load_history() -> dict:
+    h = load_json(history_path(), None)
+    if not isinstance(h, dict) or not isinstance(h.get("scans"), list):
+        h = {"scans": []}
+    return h
+
+
+def append_history(entry: dict) -> None:
+    h = load_history()
+    h["scans"].insert(0, entry)
+    h["scans"] = h["scans"][:40]
+    try:
+        atomic_write_json(history_path(), h)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 기본 내장 시그니처 (오프라인 폴백)
+# ---------------------------------------------------------------------------
+def builtin_signatures() -> dict:
+    return {
+        "schema": 1,
+        "product": APP_NAME_EN,
+        "version": "builtin-2026.12.27",
+        "updated_at": None,
+        "publisher": "Mungtaengi Defender Labs (내장)",
+        "notes": "네트워크 없이 내장된 최소 시그니처입니다. 정의 업데이트를 실행하면 최신 DB를 받아옵니다.",
+        "hashes": {
+            EICAR_SHA256: {
+                "name": "EICAR-Test-File",
+                "verdict": "malicious",
+                "severity": "test",
+                "category": "testfile",
+                "description": "EICAR 표준 안티바이러스 테스트 파일입니다. 실제 악성코드가 아닌 탐지 테스트용입니다.",
+            }
+        },
+        "patterns": [
+            {"id": "MUNG-TEST-0001", "name": "EICAR-Test-File", "verdict": "malicious", "severity": "test",
+             "where": "content", "match": {"type": "contains", "value": EICAR_STRING},
+             "prefilter": [EICAR_STRING],
+             "description": "EICAR 표준 안티바이러스 테스트 문자열이 발견되었습니다.", "category": "testfile"},
+            {"id": "MUNG-TROJAN-0001", "name": "Linux.Shell.ReverseShell", "verdict": "malicious", "severity": "critical",
+             "where": "content", "match": {"type": "regex", "value": r"bash\s+-i\s+>&\s*/dev/(tcp|udp)/[^\s/]+/\d+"},
+             "prefilter": ["dev/tcp", "dev/udp"],
+             "description": "셸을 공격자에게 연결하는 리버스 셸 명령이 발견되었습니다.", "category": "backdoor"},
+            {"id": "MUNG-TROJAN-0003", "name": "Linux.Downloader.PipeToShell", "verdict": "malicious", "severity": "high",
+             "where": "content", "match": {"type": "regex", "value": r"\b(curl|wget)\s+[^|\n]{1,200}\|\s*(sudo\s+)?(ba|z)?sh\b"},
+             "prefilter": ["curl", "wget"],
+             "description": "인터넷에서 받은 스크립트를 검사 없이 바로 실행하는 명령이 발견되었습니다.", "category": "downloader"},
+            {"id": "MUNG-MINER-0001", "name": "RiskTool.CoinMiner.Config", "verdict": "suspicious", "severity": "medium",
+             "where": "content", "match": {"type": "contains", "value": "stratum+tcp://"},
+             "prefilter": ["stratum+tcp://"],
+             "description": "코인 채굴 풀(stratum) 접속 설정이 발견되었습니다.", "category": "miner"},
+            {"id": "MUNG-WIPER-0001", "name": "Linux.Wiper.DestructiveCommand", "verdict": "malicious", "severity": "critical",
+             "where": "content", "match": {"type": "regex", "value": r"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*\s+(/|/\*)(\s|$|;|&|\|)|--no-preserve-root"},
+             "prefilter": ["rm ", "--no-preserve-root"],
+             "description": "루트 디렉터리(/)를 지우는 파괴적인 명령이 발견되었습니다.", "category": "wiper"},
+            {"id": "MUNG-BOMB-0001", "name": "Linux.ForkBomb", "verdict": "suspicious", "severity": "medium",
+             "where": "content", "match": {"type": "contains", "value": ":(){ :|:& };:"},
+             "prefilter": [":(){ :|:& };:"],
+             "description": "포크 폭탄(시스템을 멈추게 하는 코드)이 발견되었습니다.", "category": "dos"},
+        ],
+    }
+
+
+def normalize_verdict(entry: dict) -> str:
+    v = entry.get("verdict")
+    if v in ("malicious", "suspicious", "clean"):
+        return v
+    return "suspicious" if entry.get("severity") in ("low", "medium", "test") else "malicious"
+
+
+def compile_signatures(sigs: dict) -> tuple[dict, list, list]:
+    """(hashes, content_patterns, filename_patterns) — 패턴에 정규식 컴파일 결과를 붙인다."""
+    hashes = sigs.get("hashes") if isinstance(sigs.get("hashes"), dict) else {}
+    content, names = [], []
+    for p in sigs.get("patterns") or []:
+        if not isinstance(p, dict):
+            continue
+        m = p.get("match") or {}
+        mtype, val = m.get("type"), m.get("value")
+        if not isinstance(val, str) or mtype not in ("contains", "regex"):
+            continue
+        cp = dict(p)
+        cp["_verdict"] = normalize_verdict(p)
+        cp["_severity"] = p.get("severity", "medium")
+        if mtype == "regex":
+            try:
+                cp["_re"] = re.compile(val)
+            except re.error:
+                continue
+        # 내용 패턴 사전 필터: 이 문자열(중 하나)이 없으면 정규식을 건너뛴다
+        pf = p.get("prefilter")
+        if pf is None and mtype == "contains":
+            pf = [val]
+        if isinstance(pf, str):
+            pf = [pf]
+        cp["_prefilter"] = [x.encode("utf-8", "ignore") for x in pf] if isinstance(pf, list) else None
+        if p.get("where") == "filename":
+            names.append(cp)
+        else:
+            content.append(cp)
+    return hashes, content, names
+
+
+# ---------------------------------------------------------------------------
+# HTTP 헬퍼 — IPv4 우선 연결 (깨진 IPv6 환경에서 urllib 이 연결 지연되는 것 방지)
+# ---------------------------------------------------------------------------
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        host = self.host
+        last_err: OSError | None = None
+        try:
+            infos = socket.getaddrinfo(host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for family, socktype, proto, _canon, sa in infos:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(self.timeout)
+            try:
+                sock.connect(sa)
+                self.sock = self._context.wrap_socket(sock, server_hostname=host)
+                return
+            except OSError as exc:
+                last_err = exc
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if last_err is not None:
+            raise last_err
+        super().connect()
+
+
+def http_json_request(url: str, method: str = "GET", body: bytes | None = None, headers: dict | None = None,
+                      timeout: float = 6.0, max_bytes: int = 4 * 1024 * 1024) -> tuple[int, bytes]:
+    """작은 API 요청용 — HTTPS 는 IPv4 주소로 먼저 연결한다. (status, body) 반환."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    hdrs = {"User-Agent": f"mungtaengi-defender/{VERSION}", "Accept": "application/json", "Accept-Encoding": "identity"}
+    if headers:
+        hdrs.update(headers)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    if parts.scheme == "https":
+        conn: http.client.HTTPConnection = _IPv4HTTPSConnection(host, port=parts.port or 443, timeout=timeout,
+                                                                context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(host, port=parts.port or 80, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read(max_bytes)
+        return resp.status, data
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 시그니처 저장소
+# ---------------------------------------------------------------------------
+class UpdateError(Exception):
+    pass
+
+
+class SignatureStore:
+    def __init__(self, base_url: str | None = None):
+        self.base_url = (base_url or api_base()).rstrip("/")
+        self._sigs = None
+        self._mtime = None
+
+    def load(self, force: bool = False) -> dict:
+        path = sig_path()
+        try:
+            st = os.stat(path)
+            if not force and self._sigs is not None and self._mtime == st.st_mtime:
+                return self._sigs
+            data = load_json(path, None)
+            if isinstance(data, dict) and isinstance(data.get("hashes"), dict) and isinstance(data.get("patterns"), list):
+                self._sigs = data
+                self._mtime = st.st_mtime
+                return data
+        except OSError:
+            pass
+        self._sigs = builtin_signatures()
+        self._mtime = None
+        return self._sigs
+
+    def source(self) -> str:
+        self.load()
+        return "cache" if self._mtime is not None else "builtin"
+
+    def info(self) -> dict:
+        sigs = self.load()
+        return {
+            "version": sigs.get("version"),
+            "updated_at": sigs.get("updated_at"),
+            "hash_count": len(sigs.get("hashes") or {}),
+            "pattern_count": len(sigs.get("patterns") or []),
+            "signature_count": len(sigs.get("hashes") or {}) + len(sigs.get("patterns") or []),
+            "source": self.source(),
+            "cache_path": sig_path(),
+        }
+
+    def update(self, timeout: float = 15.0) -> dict:
+        url = f"{self.base_url}/api/v1/signatures"
+        try:
+            status, raw = http_json_request(url, timeout=timeout, max_bytes=8 * 1024 * 1024)
+            if status != 200:
+                raise UpdateError(f"HTTP {status}")
+        except UpdateError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise UpdateError(f"{url} 연결 실패: {exc}") from exc
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise UpdateError(f"응답 JSON 해석 실패: {exc}") from exc
+        if not isinstance(data, dict):
+            raise UpdateError("응답이 JSON 객체가 아닙니다")
+        if not isinstance(data.get("version"), str) or not isinstance(data.get("hashes"), dict) or not isinstance(data.get("patterns"), list):
+            raise UpdateError("시그니처 DB 형식이 올바르지 않습니다 (version/hashes/patterns)")
+        if not data["version"].strip():
+            raise UpdateError("시그니처 버전이 비어 있습니다")
+        # 패턴 정규식 검증
+        _, content, names = compile_signatures(data)
+        bad = sum(1 for p in content + names if p.get("match", {}).get("type") == "regex" and "_re" not in p)
+        if bad:
+            raise UpdateError(f"정규식 패턴 {bad}개를 해석할 수 없습니다")
+        old = self.info()
+        atomic_write_json(sig_path(), data)
+        self.load(force=True)
+        info = self.info()
+        info.update({
+            "ok": True,
+            "changed": old.get("version") != info["version"] or old.get("source") != "cache",
+            "previous_version": old.get("version"),
+            "api_base": self.base_url,
+        })
+        return info
+
+
+# ---------------------------------------------------------------------------
+# 클라우드 보호 / 리포트
+# ---------------------------------------------------------------------------
+def cloud_lookup(sha256: str, base_url: str | None = None, timeout: float = 6.0) -> dict | None:
+    base = (base_url or api_base()).rstrip("/")
+    url = f"{base}/api/v1/lookup?sha256={urllib.parse.quote(sha256)}"
+    try:
+        status, raw = http_json_request(url, timeout=timeout, max_bytes=64 * 1024)
+        if status != 200:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict) and data.get("sha256") == sha256 and data.get("verdict") in ("clean", "suspicious", "malicious"):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def cloud_lookup_batch(shas: list[str], base_url: str | None = None, timeout: float = 6.0) -> dict[str, dict] | None:
+    """여러 SHA-256 을 한 요청으로 조회 (GET /api/v1/lookup?sha256=a,b,c — 최대 64개).
+
+    서버가 배치를 지원하지 않거나 실패하면 None 을 돌려준다(호출자가 개별 조회로 폴백).
+    """
+    if not shas:
+        return {}
+    base = (base_url or api_base()).rstrip("/")
+    url = f"{base}/api/v1/lookup?sha256=" + ",".join(shas)
+    try:
+        status, raw = http_json_request(url, timeout=timeout, max_bytes=1024 * 1024)
+        if status != 200:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("results"), dict):
+        return None
+    out: dict[str, dict] = {}
+    for k, v in data["results"].items():
+        if isinstance(v, dict) and v.get("sha256") == k and v.get("verdict") in ("clean", "suspicious", "malicious"):
+            out[k] = v
+    return out
+
+
+def submit_report(threat: dict, def_version: str | None, base_url: str | None = None, timeout: float = 6.0) -> dict | None:
+    base = (base_url or api_base()).rstrip("/")
+    body = {
+        "sha256": threat.get("sha256"),
+        "threat_name": (threat.get("threat_name") or "Unknown")[:120],
+        "severity": threat.get("severity") if threat.get("severity") in SEVERITY_RANK else "unknown",
+        "source": threat.get("source") if threat.get("source") in ("signature", "pattern", "cloud", "heuristic", "unknown") else "unknown",
+        "definition_version": (def_version or "")[:40],
+        "client_version": VERSION,
+        "platform": f"Linux {_platform.release()}"[:60],
+        "file_size": int(threat.get("size") or 0),
+        "path_basename": os.path.basename(threat.get("path") or "")[:120],
+    }
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    try:
+        status, raw = http_json_request(f"{base}/api/v1/report", method="POST", body=data,
+                                        headers={"Content-Type": "application/json"}, timeout=timeout, max_bytes=16 * 1024)
+        if status in (200, 201):
+            return json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 검사 엔진
+# ---------------------------------------------------------------------------
+def hash_file(path: str, limit: int | None = None) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+            if limit is not None and size > limit:
+                break
+    return h.hexdigest(), size
+
+
+def is_executable_or_script(path: str, st: os.stat_result, head: bytes) -> bool:
+    """클라우드 평판 조회 대상: 실행 권한이 있거나, 실행 매직(ELF/PE/스크립트 #!)이거나, 실행 확장자."""
+    if st.st_mode & 0o111:
+        return True
+    ext = os.path.splitext(path)[1].lower()
+    if ext in EXEC_EXTS:
+        return True
+    if head.startswith(b"#!") or head.startswith(b"\x7fELF") or head.startswith(b"MZ"):
+        return True
+    return False
+
+
+def _severity_key(t: dict) -> int:
+    return SEVERITY_RANK.get(t.get("severity") or "unknown", 0)
+
+
+def _threat_from_match(path: str, sha: str, size: int, entry: dict, source: str, pattern_id: str | None = None) -> dict:
+    return {
+        "path": path,
+        "sha256": sha,
+        "size": size,
+        "threat_name": entry.get("name") or "Unknown",
+        "verdict": normalize_verdict(entry),
+        "severity": entry.get("severity") or "medium",
+        "category": entry.get("category") or "unknown",
+        "description": entry.get("description") or "",
+        "source": source,
+        "pattern_id": pattern_id,
+    }
+
+
+class Scanner:
+    """빠른/전체/지정/시스템/실시간 검사 공용 엔진."""
+
+    def __init__(self, store: SignatureStore, config: dict, base_url: str | None = None,
+                 progress=None, cancel_event: threading.Event | None = None,
+                 max_file_size: int = DEFAULT_MAX_FILE_SIZE, cloud: bool | None = None,
+                 report: bool | None = None):
+        self.store = store
+        self.config = config
+        self.base_url = (base_url or api_base()).rstrip("/")
+        sigs = store.load()
+        self.definition_version = sigs.get("version")
+        self.hashes, self.content_patterns, self.filename_patterns = compile_signatures(sigs)
+        self.data_root = os.path.abspath(get_data_dir())
+        exc = config.get("exclusions") or {}
+        self.excl_paths = [os.path.abspath(os.path.expanduser(p)).rstrip(os.sep) or "/" for p in exc.get("paths", [])]
+        self.excl_exts = {("." + e.lstrip(".")).lower() for e in exc.get("extensions", [])}
+        self.progress = progress
+        self.cancel_event = cancel_event or threading.Event()
+        self.max_file_size = max_file_size
+        self.cloud = bool(config.get("cloud_protection")) if cloud is None else cloud
+        self.report = bool(config.get("auto_sample_submission")) if report is None else report
+        self.canceled = False
+        self.skipped = 0
+        self.errors = 0
+        self._cloud_cache: dict[str, dict | None] = {}
+        self._disk_cache: dict[str, dict] = self._load_cloud_cache()
+        self._disk_cache_dirty = False
+        self._pending_paths: dict[str, list[tuple[str, int]]] = {}
+        self.cloud_lookups_done = 0
+        self.cloud_lookups_skipped = 0
+        self._last_progress = 0.0
+        self._lock = threading.Lock()
+
+    # -- 클라우드 평판 디스크 캐시 ---------------------------------------------------
+    def _cloud_cache_path(self) -> str:
+        return os.path.join(get_data_dir(), "cloud-cache.json")
+
+    def _load_cloud_cache(self) -> dict[str, dict]:
+        raw = load_json(self._cloud_cache_path(), None)
+        if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
+            return {}
+        now = time.time()
+        return {k: v for k, v in raw["entries"].items() if isinstance(v, dict) and v.get("expires", 0) > now and isinstance(v.get("res"), dict)}
+
+    def save_cloud_cache(self) -> None:
+        if not self._disk_cache_dirty:
+            return
+        entries = self._disk_cache
+        if len(entries) > 20000:
+            items = sorted(entries.items(), key=lambda kv: kv[1].get("expires", 0), reverse=True)[:20000]
+            entries = dict(items)
+        try:
+            atomic_write_json(self._cloud_cache_path(), {"updated_at": now_iso(), "entries": entries})
+            self._disk_cache_dirty = False
+        except Exception:
+            pass
+
+    def _cache_put(self, sha: str, res: dict | None) -> None:
+        if not res or res.get("verdict") not in ("clean", "suspicious", "malicious"):
+            return
+        ttl = CLOUD_CACHE_TTL_CLEAN if res.get("verdict") == "clean" else CLOUD_CACHE_TTL_THREAT
+        self._disk_cache[sha] = {"expires": int(time.time()) + ttl, "res": {
+            "verdict": res.get("verdict"), "threat_name": res.get("threat_name"), "severity": res.get("severity"),
+            "category": res.get("category"), "description": res.get("description"),
+        }}
+        self._disk_cache_dirty = True
+
+    # -- 제외 -----------------------------------------------------------------
+    def is_excluded(self, path: str) -> bool:
+        ap = os.path.abspath(path)
+        if ap == self.data_root or ap.startswith(self.data_root + os.sep):
+            return True
+        for ep in self.excl_paths:
+            if ap == ep or ap.startswith(ep + os.sep):
+                return True
+        ext = os.path.splitext(ap)[1].lower()
+        if ext and ext in self.excl_exts:
+            return True
+        return False
+
+    def _emit(self, done: int, path: str | None = None, force: bool = False):
+        if not self.progress:
+            return
+        now = time.time()
+        if force or now - self._last_progress >= 0.15:
+            self._last_progress = now
+            try:
+                self.progress(done, path)
+            except Exception:
+                pass
+
+    def _cloud_lookup_cached(self, sha: str) -> dict | None:
+        with self._lock:
+            if sha in self._cloud_cache:
+                return self._cloud_cache[sha]
+            hit = self._disk_cache.get(sha)
+        if hit is not None:
+            res = dict(hit.get("res") or {})
+            res["sha256"] = sha
+            with self._lock:
+                self._cloud_cache[sha] = res
+            return res
+        res = cloud_lookup(sha, self.base_url, timeout=CLOUD_LOOKUP_TIMEOUT)
+        with self._lock:
+            self._cloud_cache[sha] = res
+            self._cache_put(sha, res)
+            if res is not None:
+                self.cloud_lookups_done += 1
+        return res
+
+    def _cloud_result_to_threat(self, ap: str, sha: str, size: int, res: dict | None) -> list[dict]:
+        if res and res.get("verdict") in ("malicious", "suspicious"):
+            return [{
+                "path": ap, "sha256": sha, "size": size,
+                "threat_name": res.get("threat_name") or "Cloud.Unknown",
+                "verdict": res.get("verdict"),
+                "severity": res.get("severity") or ("high" if res.get("verdict") == "malicious" else "medium"),
+                "category": res.get("category") or "cloud",
+                "description": res.get("description") or "클라우드 평판 조회에서 위협으로 판정되었습니다.",
+                "source": "cloud", "pattern_id": None,
+            }]
+        return []
+
+    def is_executable_or_script_quick(self, path: str) -> bool:
+        try:
+            st = os.stat(path)
+            with open(path, "rb") as f:
+                head = f.read(4)
+            return is_executable_or_script(path, st, head)
+        except OSError:
+            return False
+
+    # -- 파일 하나 --------------------------------------------------------------
+    def scan_file(self, path: str, defer_cloud: bool = False, size_hint: int = 0) -> list[dict]:
+        ap = os.path.abspath(path)
+        try:
+            lst = os.lstat(ap)
+        except OSError:
+            self.errors += 1
+            return []
+        if _stat.S_ISLNK(lst.st_mode) or not _stat.S_ISREG(lst.st_mode):
+            return []
+        if lst.st_size > self.max_file_size:
+            self.skipped += 1
+            return []
+        try:
+            data = None
+            if lst.st_size <= CONTENT_SCAN_LIMIT:
+                with open(ap, "rb") as f:
+                    data = f.read()
+                sha = hashlib.sha256(data).hexdigest()
+                size = len(data)
+            else:
+                sha, size = hash_file(ap)
+        except OSError:
+            self.errors += 1
+            return []
+
+        # 1) 해시 시그니처
+        entry = self.hashes.get(sha)
+        if isinstance(entry, dict):
+            return [_threat_from_match(ap, sha, size, entry, "signature")]
+
+        # 2) 파일 이름 패턴
+        base = os.path.basename(ap)
+        for pat in self.filename_patterns:
+            val = pat["match"]["value"]
+            ok = pat["_re"].search(base) if pat["match"]["type"] == "regex" else (val in base)
+            if ok:
+                return [_threat_from_match(ap, sha, size, pat, "pattern", pat.get("id"))]
+
+        # 3) 내용 패턴 (텍스트 파일만, 사전 필터로 빠르게 거른 뒤 정규식 검사)
+        if self.content_patterns and data is not None:
+            head = data[:4096]
+            looks_text = (b"\x00" not in head) or head.startswith(b"#!")
+            if looks_text:
+                candidates = [pat for pat in self.content_patterns
+                              if not pat.get("_prefilter") or any(pf in data for pf in pat["_prefilter"])]
+                if candidates:
+                    text = data.decode("utf-8", "replace")
+                    best = None
+                    for pat in candidates:
+                        val = pat["match"]["value"]
+                        hit = pat["_re"].search(text) if pat["match"]["type"] == "regex" else (val in text)
+                        if hit:
+                            t = _threat_from_match(ap, sha, size, pat, "pattern", pat.get("id"))
+                            if best is None or _severity_key(t) > _severity_key(best):
+                                best = t
+                    if best is not None:
+                        return [best]
+
+        # 4) 클라우드 보호 (실행 파일/스크립트 해시 평판)
+        if self.cloud:
+            head = data[:4] if data is not None else b""
+            if data is None:
+                try:
+                    with open(ap, "rb") as f:
+                        head = f.read(4)
+                except OSError:
+                    head = b""
+            if is_executable_or_script(ap, lst, head):
+                if defer_cloud:
+                    # 캐시 확인 → 없으면 대기 목록에 모아 두었다가 배치 조회
+                    cached = self._cloud_cache.get(sha)
+                    if cached is not None:
+                        return self._cloud_result_to_threat(ap, sha, size, cached)
+                    hit = self._disk_cache.get(sha)
+                    if hit is not None:
+                        res = dict(hit.get("res") or {})
+                        res["sha256"] = sha
+                        with self._lock:
+                            self._cloud_cache[sha] = res
+                        return self._cloud_result_to_threat(ap, sha, size, res)
+                    with self._lock:
+                        locs = self._pending_paths.get(sha)
+                        if locs is None:
+                            if len(self._pending_paths) >= CLOUD_MAX_LOOKUPS_PER_SCAN:
+                                self.cloud_lookups_skipped += 1
+                                return []
+                            locs = self._pending_paths.setdefault(sha, [])
+                        locs.append((ap, size))
+                    return []
+                return self._cloud_result_to_threat(ap, sha, size, self._cloud_lookup_cached(sha))
+        return []
+
+    # -- 경로 스캔 ----------------------------------------------------------------
+    def scan_paths(self, paths: list[str], kind: str = "custom") -> dict:
+        t0 = time.time()
+        started = now_iso()
+        threats: list[dict] = []
+        seen_threat_keys: set[tuple] = set()
+        files = 0
+
+        def handle_file(fp: str):
+            nonlocal files
+            if self.cancel_event.is_set():
+                self.canceled = True
+                return
+            if self.is_excluded(fp):
+                return
+            files += 1
+            self._emit(files, fp)
+            for t in self.scan_file(fp, defer_cloud=bool(self.cloud)):
+                key = (t["path"], t["sha256"], t["threat_name"])
+                if key not in seen_threat_keys:
+                    seen_threat_keys.add(key)
+                    threats.append(t)
+                    if self.report:
+                        submit_report(t, self.definition_version, self.base_url)
+
+        for raw in paths:
+            if self.canceled or self.cancel_event.is_set():
+                self.canceled = True
+                break
+            p = os.path.abspath(os.path.expanduser(raw))
+            if not os.path.exists(p):
+                self.errors += 1
+                continue
+            if os.path.isfile(p) or os.path.islink(p):
+                if os.path.isfile(p) and not os.path.islink(p):
+                    handle_file(p)
+                continue
+            if os.path.isdir(p):
+                if self.is_excluded(p):
+                    continue
+                for root, dirs, names in os.walk(p, followlinks=False, onerror=self._walk_error):
+                    if self.cancel_event.is_set():
+                        self.canceled = True
+                        break
+                    if root in FULL_SKIP_DIRS:
+                        dirs[:] = []
+                        continue
+                    dirs[:] = sorted(
+                        d for d in dirs
+                        if not os.path.islink(os.path.join(root, d))
+                        and os.path.join(root, d) not in FULL_SKIP_DIRS
+                        and not self.is_excluded(os.path.join(root, d))
+                    )
+                    for name in sorted(names):
+                        fp = os.path.join(root, name)
+                        if os.path.islink(fp):
+                            continue
+                        handle_file(fp)
+                    if self.canceled:
+                        break
+                if self.canceled:
+                    break
+        finished = now_iso()
+        # 대기 중인 클라우드 평판 조회 — 배치 API(24개씩)로 묶어 조회하고, 실패 시 개별 조회로 폴백
+        if self._pending_paths and not self.canceled:
+            pending = list(self._pending_paths.items())
+            results: dict[str, dict | None] = {}
+            to_query: list[str] = []
+            for sha, _locs in pending:
+                hit = self._disk_cache.get(sha)
+                if hit is not None:
+                    res = dict(hit.get("res") or {})
+                    res["sha256"] = sha
+                    results[sha] = res
+                else:
+                    to_query.append(sha)
+            for i in range(0, len(to_query), 24):
+                if self.cancel_event.is_set():
+                    self.canceled = True
+                    break
+                chunk = to_query[i:i + 24]
+                batch = cloud_lookup_batch(chunk, self.base_url, CLOUD_LOOKUP_TIMEOUT + 4)
+                if batch is not None:
+                    for h in chunk:
+                        results[h] = batch.get(h)
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=CLOUD_LOOKUP_WORKERS) as ex:
+                        futs = {ex.submit(cloud_lookup, h, self.base_url, CLOUD_LOOKUP_TIMEOUT): h for h in chunk}
+                        for f, h in futs.items():
+                            try:
+                                results[h] = f.result()
+                            except Exception:
+                                results[h] = None
+                self.cloud_lookups_done += len(chunk)
+            for sha, locs in pending:
+                res = results.get(sha)
+                if res is not None:
+                    with self._lock:
+                        self._cloud_cache[sha] = res
+                        self._cache_put(sha, res)
+                for ap, size in locs:
+                    for t in self._cloud_result_to_threat(ap, sha, size, res):
+                        key = (t["path"], t["sha256"], t["threat_name"])
+                        if key not in seen_threat_keys:
+                            seen_threat_keys.add(key)
+                            threats.append(t)
+                            if self.report:
+                                submit_report(t, self.definition_version, self.base_url)
+        self.save_cloud_cache()
+        self._emit(files, None, force=True)
+        result = {
+            "kind": kind,
+            "paths": [os.path.abspath(os.path.expanduser(x)) for x in paths],
+            "started_at": started,
+            "finished_at": finished,
+            "duration_seconds": round(time.time() - t0, 3),
+            "files_scanned": files,
+            "files_skipped": self.skipped,
+            "errors": self.errors,
+            "threats": threats,
+            "threat_count": len(threats),
+            "clean": len(threats) == 0,
+            "canceled": self.canceled,
+            "definition_version": self.definition_version,
+            "cloud_protection": self.cloud,
+            "cloud_lookups_done": self.cloud_lookups_done,
+            "cloud_lookups_skipped": self.cloud_lookups_skipped,
+        }
+        return result
+
+    def _walk_error(self, _exc):
+        self.errors += 1
+
+    def scan_realtime_files(self, files: list[str]) -> list[dict]:
+        threats = []
+        for fp in files:
+            if self.cancel_event.is_set():
+                break
+            if self.is_excluded(fp):
+                continue
+            for t in self.scan_file(fp):
+                t["realtime"] = True
+                threats.append(t)
+                if self.report:
+                    submit_report(t, self.definition_version, self.base_url)
+        self.save_cloud_cache()
+        return threats
+
+
+def quick_paths() -> list[str]:
+    out = []
+    for p in QUICK_PATHS:
+        ap = os.path.abspath(os.path.expanduser(p))
+        if os.path.isdir(ap) and ap not in out:
+            out.append(ap)
+    if not out:
+        out.append(os.path.abspath(os.path.expanduser("~")))
+    return out
+
+
+def run_scan(kind: str, paths: list[str], store: SignatureStore, config: dict,
+             progress=None, cancel_event: threading.Event | None = None) -> dict:
+    max_size = REALTIME_MAX_FILE_SIZE if kind == "realtime" else DEFAULT_MAX_FILE_SIZE
+    scanner = Scanner(store, config, progress=progress, cancel_event=cancel_event, max_file_size=max_size)
+    if kind == "realtime":
+        return scanner
+    return scanner.scan_paths(paths, kind)
+
+
+# ---------------------------------------------------------------------------
+# 격리소
+# ---------------------------------------------------------------------------
+class QuarantineError(Exception):
+    pass
+
+
+class Quarantine:
+    def __init__(self, root: str | None = None):
+        self.root = root or quarantine_dir()
+        self.files_dir = os.path.join(self.root, "files")
+        self.manifest_path = os.path.join(self.root, "manifest.json")
+
+    def _load(self) -> dict:
+        m = load_json(self.manifest_path, None)
+        if not isinstance(m, dict) or not isinstance(m.get("entries"), list):
+            m = {"version": 1, "entries": []}
+        return m
+
+    def _save(self, m: dict) -> None:
+        ensure_dir(self.root)
+        ensure_dir(self.files_dir)
+        os.chmod(self.root, 0o700)
+        os.chmod(self.files_dir, 0o700)
+        atomic_write_json(self.manifest_path, m)
+        try:
+            os.chmod(self.manifest_path, 0o600)
+        except OSError:
+            pass
+
+    def entries(self) -> list[dict]:
+        return list(self._load().get("entries", []))
+
+    def get(self, qid: str) -> dict | None:
+        for e in self.entries():
+            if e.get("id") == qid:
+                return e
+        return None
+
+    def blob_path(self, entry: dict) -> str:
+        return os.path.join(self.files_dir, entry.get("blob") or "")
+
+    def add_file(self, path: str, threat: dict | None = None) -> dict:
+        """파일을 zlib 압축으로 안전하게 격리한다(원본 문자열이 그대로 남지 않음)."""
+        ap = os.path.abspath(os.path.expanduser(path))
+        try:
+            st = os.lstat(ap)
+        except OSError as exc:
+            raise QuarantineError(f"파일을 찾을 수 없습니다: {ap} ({exc})") from exc
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+            raise QuarantineError("일반 파일만 격리할 수 있습니다")
+        try:
+            with open(ap, "rb") as f:
+                raw = f.read()
+        except PermissionError as exc:
+            raise PermissionError(f"권한이 없어 격리할 수 없습니다: {ap}") from exc
+        except OSError as exc:
+            raise QuarantineError(f"파일을 읽지 못했습니다: {exc}") from exc
+        sha = hashlib.sha256(raw).hexdigest()
+        qid = "q-" + uuid.uuid4().hex[:12]
+        blob = f"{qid}.q"
+        ensure_dir(self.root)
+        ensure_dir(self.files_dir)
+        try:
+            os.chmod(self.root, 0o700)
+            os.chmod(self.files_dir, 0o700)
+        except OSError:
+            pass
+        bpath = os.path.join(self.files_dir, blob)
+        payload = zlib.compress(raw, 6)
+        fd = os.open(bpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        entry = {
+            "id": qid,
+            "blob": blob,
+            "original_path": ap,
+            "original_mode": _stat.S_IMODE(st.st_mode),
+            "original_mtime": int(st.st_mtime),
+            "size": len(raw),
+            "sha256": sha,
+            "threat_name": (threat or {}).get("threat_name") or "Manual.Quarantine",
+            "verdict": (threat or {}).get("verdict") or "suspicious",
+            "severity": (threat or {}).get("severity") or "unknown",
+            "category": (threat or {}).get("category") or "unknown",
+            "description": (threat or {}).get("description") or "",
+            "source": (threat or {}).get("source") or "manual",
+            "quarantined_at": now_iso(),
+        }
+        m = self._load()
+        m["entries"].append(entry)
+        self._save(m)
+        try:
+            os.unlink(ap)
+        except PermissionError as exc:
+            # 원본을 지우지 못하면 격리 항목을 되돌린다
+            m["entries"] = [e for e in m["entries"] if e["id"] != qid]
+            self._save(m)
+            try:
+                os.unlink(bpath)
+            except OSError:
+                pass
+            raise PermissionError(f"원본 파일을 지울 권한이 없습니다: {ap}") from exc
+        except OSError as exc:
+            m["entries"] = [e for e in m["entries"] if e["id"] != qid]
+            self._save(m)
+            try:
+                os.unlink(bpath)
+            except OSError:
+                pass
+            raise QuarantineError(f"원본 파일을 옮기지 못했습니다: {exc}") from exc
+        return entry
+
+    def restore(self, qid: str, dest: str | None = None) -> dict:
+        m = self._load()
+        entry = next((e for e in m["entries"] if e.get("id") == qid), None)
+        if entry is None:
+            raise QuarantineError(f"격리 항목을 찾을 수 없습니다: {qid}")
+        bpath = self.blob_path(entry)
+        try:
+            with open(bpath, "rb") as f:
+                raw = zlib.decompress(f.read())
+        except Exception as exc:  # noqa: BLE001
+            raise QuarantineError(f"격리 파일을 읽지 못했습니다: {exc}") from exc
+        target = os.path.abspath(os.path.expanduser(dest)) if dest else entry["original_path"]
+        if os.path.exists(target):
+            root, ext = os.path.splitext(target)
+            target = f"{root}.restored{ext}"
+        try:
+            ensure_dir(os.path.dirname(target))
+            with open(target, "wb") as f:
+                f.write(raw)
+            try:
+                os.chmod(target, int(entry.get("original_mode", 0o644)))
+                os.utime(target, (time.time(), int(entry.get("original_mtime", time.time()))))
+            except OSError:
+                pass
+        except PermissionError as exc:
+            raise PermissionError(f"복원할 권한이 없습니다: {target}") from exc
+        except OSError as exc:
+            raise QuarantineError(f"복원하지 못했습니다: {exc}") from exc
+        try:
+            os.unlink(bpath)
+        except OSError:
+            pass
+        m["entries"] = [e for e in m["entries"] if e.get("id") != qid]
+        self._save(m)
+        return {"ok": True, "restored_to": target, "id": qid, "sha256": entry.get("sha256")}
+
+    def delete(self, qid: str) -> dict:
+        m = self._load()
+        entry = next((e for e in m["entries"] if e.get("id") == qid), None)
+        if entry is None:
+            raise QuarantineError(f"격리 항목을 찾을 수 없습니다: {qid}")
+        bpath = self.blob_path(entry)
+        try:
+            os.unlink(bpath)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise QuarantineError(f"격리 파일을 삭제하지 못했습니다: {exc}") from exc
+        m["entries"] = [e for e in m["entries"] if e.get("id") != qid]
+        self._save(m)
+        return {"ok": True, "deleted": qid, "sha256": entry.get("sha256")}
+
+
+# ---------------------------------------------------------------------------
+# 관리자(UAC) 헬퍼
+# ---------------------------------------------------------------------------
+def uac_available() -> bool:
+    return os.path.isfile(UAC_BIN) and os.access(UAC_BIN, os.X_OK)
+
+
+def _sudo_nopasswd_available() -> bool:
+    try:
+        return subprocess.run(["/usr/bin/sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except Exception:
+        return False
+
+
+def defender_exe() -> str:
+    return sys.argv[0] if os.path.isabs(sys.argv[0]) else (shutil.which("mungtaengi-defender") or "/usr/bin/mungtaengi-defender")
+
+
+def run_admin_uac(title: str, cmd_str: str, timeout: float | None = None, app: str = APP_NAME) -> subprocess.CompletedProcess:
+    """mungtaengi-uac 로 동의 창을 띄우고 명령을 실행한다. uac 가 없으면 직접 실행."""
+    if uac_available():
+        argv = [UAC_BIN, "--title", title, "--app", app, "--publisher", "Mungtaengi Linux", "--cmd", cmd_str]
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(["/bin/sh", "-c", cmd_str], capture_output=True, text=True, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def print_threat_line(t: dict) -> None:
+    sev = SEVERITY_KO.get(t.get("severity"), t.get("severity"))
+    verdict = VERDICT_KO.get(t.get("verdict"), t.get("verdict"))
+    src = t.get("source")
+    pid = f" · {t.get('pattern_id')}" if t.get("pattern_id") else ""
+    print(f"  ⚠️ 위협 발견: {t['path']}")
+    print(f"     이름: {t['threat_name']} ({sev} · {verdict} · {src}{pid})")
+    if t.get("description"):
+        print(f"     설명: {t['description']}")
+    print(f"     SHA-256: {t['sha256']}")
+
+
+def cli_scan(args, store: SignatureStore, config: dict) -> int:
+    if args.quick:
+        kind, paths = "quick", quick_paths()
+    elif args.full:
+        kind, paths = "full", ["/"]
+    elif args.system_scan:
+        kind, paths = "system", [p for p in SYSTEM_SCAN_PATHS if os.path.exists(p)]
+    else:
+        kind, paths = "custom", list(args.scan)
+
+    cancel = threading.Event()
+    last = [0.0]
+
+    def progress(done, path):
+        if args.json:
+            return
+        now = time.time()
+        if path and now - last[0] > 0.6:
+            last[0] = now
+            sys.stdout.write(f"\r  검사 중… {done}개 · {os.path.basename(path)[:40]:<40}")
+            sys.stdout.flush()
+
+    if not args.json:
+        info = store.info()
+        print(f"🛡️  {APP_NAME} v{VERSION} — { {'quick': '빠른 검사', 'full': '전체 검사', 'system': '시스템 영역 검사', 'custom': '지정 검사'}.get(kind, kind) }")
+        print(f"    정의: {info['version']} (시그니처 {info['signature_count']}개 · {'캐시' if info['source'] == 'cache' else '내장'})")
+        print(f"    대상: {', '.join(paths[:6])}{' …' if len(paths) > 6 else ''}")
+    result = run_scan(kind, paths, store, config, progress=progress, cancel_event=cancel)
+    if not args.json:
+        sys.stdout.write("\r" + " " * 80 + "\r")
+        for t in result["threats"]:
+            print_threat_line(t)
+        if result["threats"]:
+            print(f"⚠️  {random.choice(THREAT_PHRASES)} — 위협 {result['threat_count']}개, 파일 {result['files_scanned']}개 검사 ({result['duration_seconds']}초)")
+            print(f"    조치: mungtaengi-defender --quarantine \"{result['threats'][0]['path']}\"  또는 GUI에서 [격리]")
+        else:
+            print(f"✅ 조치가 필요하지 않습니다 — {random.choice(SAFE_PHRASES)} (파일 {result['files_scanned']}개 · {result['duration_seconds']}초)")
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    if not args.no_record:
+        config["last_scan"] = {
+            "time": result["finished_at"], "kind": kind, "files": result["files_scanned"],
+            "threats": result["threat_count"], "duration": result["duration_seconds"],
+        }
+        try:
+            save_config(config)
+        except Exception:
+            pass
+        append_history({"time": result["finished_at"], "kind": kind, "files": result["files_scanned"],
+                        "threats": result["threat_count"], "duration": result["duration_seconds"], "clean": result["clean"]})
+    return EXIT_THREAT if result["threats"] else EXIT_OK
+
+
+def cli_update(args, store: SignatureStore) -> int:
+    try:
+        info = store.update()
+    except UpdateError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"❌ 정의 업데이트 실패: {exc}")
+            print(f"   기존 정의({store.info()['version']})를 그대로 사용합니다.")
+        return EXIT_ERROR
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(f"🔄 정의 업데이트 완료: v{info['version']} (해시 {info['hash_count']} · 패턴 {info['pattern_count']} · 총 {info['signature_count']}개)")
+        print(f"   업데이트 시각: {local_str(info['updated_at'])} · 출처: {info['api_base']}/api/v1/signatures")
+        print(f"   로컬 캐시: {info['cache_path']}")
+        if info.get("previous_version") and info.get("previous_version") != info["version"]:
+            print(f"   이전 버전: {info['previous_version']} → 새 버전: {info['version']} ㅋㅋ")
+        elif info.get("previous_version") == info["version"]:
+            print("   이미 최신 정의입니다 ㅋㅋ")
+    return EXIT_OK
+
+
+def cli_status(args, store: SignatureStore, config: dict, q: Quarantine) -> int:
+    info = store.info()
+    entries = q.entries()
+    last = config.get("last_scan")
+    status = {
+        "app": APP_ID, "version": VERSION,
+        "definition": info,
+        "settings": {
+            "realtime_protection": config["realtime_protection"],
+            "cloud_protection": config["cloud_protection"],
+            "auto_sample_submission": config["auto_sample_submission"],
+            "exclusions": config["exclusions"],
+        },
+        "quarantine": {"count": len(entries)},
+        "last_scan": last,
+        "api_base": api_base(),
+        "data_dir": get_data_dir(),
+    }
+    if args.json:
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"🛡️  {APP_NAME} v{VERSION}")
+    print(f"  정의: v{info['version']} (해시 {info['hash_count']} · 패턴 {info['pattern_count']} · {'로컬 캐시' if info['source'] == 'cache' else '내장 기본값'})")
+    print(f"  정의 기준 시각: {local_str(info['updated_at'])}")
+    print(f"  실시간 감시: {'켜짐' if config['realtime_protection'] else '꺼짐'} · 클라우드 보호: {'켜짐' if config['cloud_protection'] else '꺼짐'} · 자동 샘플 제출: {'켜짐' if config['auto_sample_submission'] else '꺼짐'}")
+    exc = config["exclusions"]
+    print(f"  제외: 폴더/파일 {len(exc['paths'])}개 · 확장자 {len(exc['extensions'])}개")
+    print(f"  격리소: {len(entries)}개 ({q.root})")
+    if last:
+        print(f"  마지막 검사: {local_str(last.get('time'))} · {last.get('kind')} · 파일 {last.get('files')}개 · 위협 {last.get('threats')}개")
+    else:
+        print("  마지막 검사: 아직 없음")
+    print(f"  API: {api_base()}")
+    if not entries:
+        print(f"  {random.choice(SAFE_PHRASES)}")
+    return EXIT_OK
+
+
+def _human_size(n) -> str:
+    n = int(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n} B"
+
+
+def cli_quarantine_list(args, q: Quarantine) -> int:
+    entries = q.entries()
+    if args.json:
+        print(json.dumps({"count": len(entries), "entries": entries}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not entries:
+        print("격리된 항목이 없습니다 ㅋㅋ")
+        return EXIT_OK
+    print(f"격리소 ({q.root}) — {len(entries)}개")
+    for e in entries:
+        print(f"  [{e['id']}] {e['threat_name']} ({SEVERITY_KO.get(e.get('severity'), e.get('severity'))}) · {_human_size(e.get('size'))}")
+        print(f"      원본: {e['original_path']}")
+        print(f"      격리 시각: {local_str(e.get('quarantined_at'))} · SHA-256 {e.get('sha256', '')[:16]}…")
+    return EXIT_OK
+
+
+def cli_quarantine_add(args, q: Quarantine, store: SignatureStore) -> int:
+    target = os.path.abspath(os.path.expanduser(args.quarantine))
+    threat = None
+    try:
+        sigs = store.load()
+        hashes, content, names = compile_signatures(sigs)
+        try:
+            sha, size = hash_file(target)
+        except OSError:
+            sha, size = None, 0
+        if sha and sha in hashes:
+            threat = _threat_from_match(target, sha, size, hashes[sha], "signature")
+        else:
+            scanner = Scanner(store, load_config(), cloud=False, report=False)
+            found = scanner.scan_file(target)
+            if found:
+                threat = found[0]
+    except Exception:
+        threat = None
+    try:
+        entry = q.add_file(target, threat)
+    except PermissionError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": "permission_denied", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"❌ {exc}")
+            print("   관리자 권한이 필요합니다. GUI의 [격리] 버튼은 mungtaengi-uac 동의 창을 띄워 처리합니다.")
+        return EXIT_ERROR
+    except QuarantineError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": "quarantine_failed", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"❌ 격리 실패: {exc}")
+        return EXIT_ERROR
+    if args.json:
+        print(json.dumps({"ok": True, "entry": entry}, ensure_ascii=False, indent=2))
+    else:
+        print(f"🔒 격리 완료: [{entry['id']}] {entry['original_path']} → {os.path.join(q.files_dir, entry['blob'])}")
+        print(f"   위협 이름: {entry['threat_name']} · SHA-256 {entry['sha256']}")
+    return EXIT_OK
+
+
+def cli_remove_file(args) -> int:
+    target = os.path.abspath(os.path.expanduser(args.remove_file))
+    try:
+        if os.path.islink(target) or os.path.isfile(target):
+            os.unlink(target)
+        else:
+            raise FileNotFoundError(target)
+    except PermissionError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": "permission_denied", "message": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"❌ 삭제 권한이 없습니다: {target}")
+        return EXIT_ERROR
+    except OSError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"❌ 삭제 실패: {exc}")
+        return EXIT_ERROR
+    if args.json:
+        print(json.dumps({"ok": True, "removed": target}, ensure_ascii=False))
+    else:
+        print(f"🗑️  제거 완료: {target}")
+    return EXIT_OK
+
+
+def cli_allow(args, config: dict) -> int:
+    exc = config["exclusions"]
+    if args.allow:
+        p = os.path.abspath(os.path.expanduser(args.allow))
+        if p not in exc["paths"]:
+            exc["paths"].append(p)
+        save_config(config)
+        print(f"제외(허용) 목록에 추가했습니다: {p}")
+        return EXIT_OK
+    if args.allow_ext:
+        ext = args.allow_ext.lower()
+        if not ext.startswith("."):
+            ext = "." + ext
+        if ext not in exc["extensions"]:
+            exc["extensions"].append(ext)
+        save_config(config)
+        print(f"제외 확장자에 추가했습니다: {ext}")
+        return EXIT_OK
+    return EXIT_ERROR
+
+
+def cli_unallow(args, config: dict) -> int:
+    exc = config["exclusions"]
+    if args.unallow:
+        p = os.path.abspath(os.path.expanduser(args.unallow))
+        exc["paths"] = [x for x in exc["paths"] if os.path.abspath(os.path.expanduser(x)) != p and x != args.unallow]
+        save_config(config)
+        print(f"제외(허용) 목록에서 제거했습니다: {args.unallow}")
+        return EXIT_OK
+    if args.unallow_ext:
+        ext = args.unallow_ext.lower()
+        ext = ext if ext.startswith(".") else "." + ext
+        exc["extensions"] = [x for x in exc["extensions"] if x.lower() != ext]
+        save_config(config)
+        print(f"제외 확장자에서 제거했습니다: {ext}")
+        return EXIT_OK
+    return EXIT_ERROR
+
+
+# ---------------------------------------------------------------------------
+# GUI (Tkinter) — Windows 보안 스타일
+# ---------------------------------------------------------------------------
+def run_gui(store: SignatureStore):
+    try:
+        import tkinter as tk
+        from tkinter import ttk, filedialog, font as tkfont
+        from tkinter import messagebox
+    except Exception as exc:  # noqa: BLE001
+        print(f"그래픽 환경(Tkinter)을 사용할 수 없어 GUI를 열지 못했습니다: {exc}", file=sys.stderr)
+        print("CLI를 사용해 보세요: mungtaengi-defender --quick / --scan <경로> / --update-defs", file=sys.stderr)
+        return EXIT_ERROR
+
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("그래픽 화면(DISPLAY)이 없습니다. CLI를 사용해 보세요: mungtaengi-defender --quick", file=sys.stderr)
+        return EXIT_ERROR
+
+    # ---- 색/폰트 ----
+    BG = "#eef2f9"
+    PANEL = "#ffffff"
+    INK = "#1b1f27"
+    MUTED = "#5c6675"
+    LINE = "#dfe5ef"
+    BLUE = "#0f6cbd"
+    BLUE_DARK = "#0b4f8a"
+    BLUE_SOFT = "#e6f1fb"
+    GREEN = "#107c10"
+    GREEN_SOFT = "#e3f5e1"
+    RED = "#c50f1f"
+    RED_SOFT = "#fde8ea"
+    AMBER = "#9d5d00"
+    AMBER_SOFT = "#fff3d6"
+    PURPLE_SOFT = "#efeafb"
+
+    root = tk.Tk()
+    root.title(APP_TITLE)
+    root.geometry("1040x720")
+    root.minsize(920, 640)
+    root.configure(bg=BG)
+
+    families = set(tkfont.families(root))
+    fam = next((f for f in ("Noto Sans CJK KR", "Noto Sans KR", "NanumGothic", "Malgun Gothic", "DejaVu Sans") if f in families), "TkDefaultFont")
+    f_base = (fam, 10)
+    f_small = (fam, 9)
+    f_bold = (fam, 10, "bold")
+    f_h1 = (fam, 20, "bold")
+    f_h2 = (fam, 14, "bold")
+    f_h3 = (fam, 11, "bold")
+    f_big = (fam, 17, "bold")
+    f_mono = ("DejaVu Sans Mono", 9)
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure("MS.Horizontal.TProgressbar", troughcolor="#dbe3ee", background=BLUE, thickness=14, bordercolor=LINE, lightcolor=BLUE, darkcolor=BLUE)
+
+    # ---- 앱 상태 ----
+    config = load_config()
+    q = Quarantine()
+    threats: list[dict] = []
+    state = {"scanning": False, "cancel": threading.Event(), "last_scan": config.get("last_scan"),
+             "api_ok": None, "rt_thread": None, "rt_stop": threading.Event(), "rt_seen": {}, "rt_ready": False}
+
+    # ---- 공용 위젯 헬퍼 ----
+    def card(parent, **kw):
+        return tk.Frame(parent, bg=PANEL, highlightbackground=LINE, highlightthickness=1, **kw)
+
+    def mk_button(parent, text, cmd, primary=False, danger=False, small=False, bg=None):
+        if bg is None:
+            bg = BLUE if primary else (RED if danger else "#f3f6fb")
+        fg = "white" if (primary or danger) else INK
+        b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=BLUE_DARK if primary else "#e3eaf4",
+                      activeforeground="white" if (primary or danger) else INK, relief="flat", bd=0,
+                      font=(fam, 9, "bold") if small else (fam, 10, "bold"), cursor="hand2",
+                      padx=10 if small else 14, pady=4 if small else 7, highlightthickness=0)
+        return b
+
+    def draw_shield(canvas, size, ok=True):
+        canvas.delete("all")
+        s = size
+        color = GREEN if ok else RED
+        bgc = GREEN_SOFT if ok else RED_SOFT
+        canvas.create_oval(2, 2, s - 2, s - 2, fill=bgc, outline=bgc)
+        pts = [(s * .5, s * .18), (s * .78, s * .27), (s * .78, s * .52), (s * .5, s * .82), (s * .22, s * .52), (s * .22, s * .27)]
+        canvas.create_polygon(pts, fill=color, outline=color)
+        if ok:
+            canvas.create_line(s * .34, s * .5, s * .46, s * .63, s * .68, s * .38, fill="white", width=max(3, int(s * .07)), capstyle="round", joinstyle="round")
+        else:
+            canvas.create_line(s * .5, s * .3, s * .5, s * .56, fill="white", width=max(3, int(s * .08)), capstyle="round")
+            canvas.create_oval(s * .44, s * .62, s * .56, s * .74, fill="white", outline="white")
+
+    # ---- 레이아웃 ----
+    root.grid_columnconfigure(1, weight=1)
+    root.grid_rowconfigure(0, weight=1)
+
+    # 사이드바
+    sidebar = tk.Frame(root, bg="#f6f4ff", width=216, highlightbackground=LINE, highlightthickness=1)
+    sidebar.grid(row=0, column=0, sticky="nsew")
+    sidebar.grid_propagate(False)
+    brand = tk.Frame(sidebar, bg="#f6f4ff")
+    brand.pack(fill="x", padx=16, pady=(18, 14))
+    brand_ico = tk.Canvas(brand, width=40, height=40, bg="#f6f4ff", highlightthickness=0)
+    brand_ico.pack(side="left", padx=(0, 8))
+    draw_shield(brand_ico, 40, ok=True)
+    bcol = tk.Frame(brand, bg="#f6f4ff")
+    bcol.pack(side="left")
+    tk.Label(bcol, text=APP_NAME, font=(fam, 12, "bold"), bg="#f6f4ff", fg=INK).pack(anchor="w")
+    tk.Label(bcol, text="보안 센터", font=f_small, bg="#f6f4ff", fg=MUTED).pack(anchor="w")
+
+    NAV = [
+        ("home", "홈"),
+        ("protection", "바이러스 및 위협 방지"),
+        ("scan", "검사 옵션"),
+        ("history", "보호 기록"),
+        ("settings", "설정"),
+        ("about", "정보"),
+    ]
+    nav_buttons = {}
+    nav_wrap = tk.Frame(sidebar, bg="#f6f4ff")
+    nav_wrap.pack(fill="x", padx=8)
+
+    def make_nav(key, label):
+        b = tk.Button(nav_wrap, text=label, anchor="w", font=f_bold if key == "home" else f_base, bg="#f6f4ff", fg=INK,
+                      activebackground=BLUE_SOFT, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                      padx=12, pady=9, command=lambda k=key: show_page(k))
+        b.pack(fill="x", pady=1)
+        nav_buttons[key] = b
+
+    for k, lbl in NAV:
+        make_nav(k, lbl)
+
+    side_foot = tk.Frame(sidebar, bg="#f6f4ff")
+    side_foot.pack(side="bottom", fill="x", padx=12, pady=12)
+    api_dot = tk.Label(side_foot, text="● API 확인 중…", font=f_small, bg="#f6f4ff", fg=MUTED, anchor="w")
+    api_dot.pack(fill="x")
+    tk.Label(side_foot, text=f"v{VERSION} · defender.opencard.uk", font=(fam, 8), bg="#f6f4ff", fg="#7c8799", anchor="w").pack(fill="x")
+
+    # 메인 영역
+    main = tk.Frame(root, bg=BG)
+    main.grid(row=0, column=1, sticky="nsew")
+    main.grid_columnconfigure(0, weight=1)
+    main.grid_rowconfigure(2, weight=1)
+
+    topbar = tk.Frame(main, bg=BG)
+    topbar.grid(row=0, column=0, sticky="ew", padx=26, pady=(18, 8))
+    tk.Label(topbar, text="보안 센터", font=f_h1, bg=BG, fg=INK).pack(side="left")
+    conn_pill = tk.Label(topbar, text="연결 확인 중…", font=(fam, 9, "bold"), bg="#e8ebf1", fg=MUTED, padx=12, pady=4)
+    conn_pill.pack(side="right", pady=(10, 0))
+
+    # 경고 배너 (위협 발견 시 표시)
+    banner = tk.Frame(main, bg=RED)
+    banner.grid(row=1, column=0, sticky="ew", padx=26, pady=(0, 8))
+    banner.grid_remove()
+    banner_lbl = tk.Label(banner, text="", font=f_bold, bg=RED, fg="white", anchor="w")
+    banner_lbl.pack(side="left", padx=14, pady=9, fill="x", expand=True)
+    tk.Button(banner, text="지금 조치하기 →", command=lambda: show_page("protection"), bg="#ffffff", fg=RED,
+              font=f_bold, relief="flat", bd=0, padx=12, pady=4, cursor="hand2").pack(side="right", padx=10, pady=6)
+
+    pages_host = tk.Frame(main, bg=BG)
+    pages_host.grid(row=2, column=0, sticky="nsew", padx=26, pady=(0, 18))
+    pages_host.grid_rowconfigure(0, weight=1)
+    pages_host.grid_columnconfigure(0, weight=1)
+    pages = {}
+    for k, _ in NAV:
+        f = tk.Frame(pages_host, bg=BG)
+        f.grid(row=0, column=0, sticky="nsew")
+        pages[k] = f
+
+    def show_page(key):
+        for k, b in nav_buttons.items():
+            b.configure(bg=BLUE_SOFT if k == key else "#f6f4ff", fg=BLUE_DARK if k == key else INK)
+        pages[key].tkraise()
+        if key == "history":
+            refresh_quarantine_list()
+            refresh_history()
+        elif key == "home":
+            refresh_home()
+        elif key == "protection":
+            refresh_threats()
+        elif key == "settings":
+            refresh_settings()
+        elif key == "about":
+            refresh_about()
+
+    # ================= 홈 페이지 =================
+    home = pages["home"]
+    hero = card(home)
+    hero.pack(fill="x", pady=(0, 12))
+    hero_in = tk.Frame(hero, bg=PANEL)
+    hero_in.pack(fill="x", padx=20, pady=16)
+    hero_canvas = tk.Canvas(hero_in, width=78, height=78, bg=PANEL, highlightthickness=0)
+    hero_canvas.pack(side="left", padx=(0, 16))
+    hero_text = tk.Frame(hero_in, bg=PANEL)
+    hero_text.pack(side="left", fill="x", expand=True)
+    home_eyebrow = tk.Label(hero_text, text="바이러스 및 위협 방지", font=(fam, 9, "bold"), bg=PANEL, fg=BLUE)
+    home_eyebrow.pack(anchor="w")
+    home_title = tk.Label(hero_text, text="", font=f_big, bg=PANEL, fg=GREEN)
+    home_title.pack(anchor="w")
+    home_phrase = tk.Label(hero_text, text="", font=f_base, bg=PANEL, fg=MUTED)
+    home_phrase.pack(anchor="w")
+    home_meta = tk.Label(hero_text, text="", font=f_small, bg=PANEL, fg=MUTED)
+    home_meta.pack(anchor="w", pady=(6, 0))
+
+    home_actions = tk.Frame(home, bg=BG)
+    home_actions.pack(fill="x", pady=(0, 12))
+    mk_button(home_actions, "빠른 검사", lambda: start_scan("quick", quick_paths()), primary=True).pack(side="left", padx=(0, 8))
+    mk_button(home_actions, "정의 업데이트", lambda: do_update_defs()).pack(side="left", padx=(0, 8))
+    mk_button(home_actions, "폴더 검사", lambda: choose_folder_scan()).pack(side="left", padx=(0, 8))
+    mk_button(home_actions, "시스템 검사 (관리자)", lambda: system_scan_via_uac()).pack(side="left", padx=(0, 8))
+
+    home_cards = tk.Frame(home, bg=BG)
+    home_cards.pack(fill="x")
+    for i in range(4):
+        home_cards.grid_columnconfigure(i, weight=1)
+    hc = {}
+    for i, (key, title) in enumerate([
+        ("protect", "바이러스 및 위협 방지"),
+        ("realtime", "실시간 감시"),
+        ("cloud", "클라우드 기반 보호"),
+        ("quarantine", "격리된 항목"),
+    ]):
+        c = card(home_cards)
+        c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
+        tk.Label(c, text=title, font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w", padx=14, pady=(12, 0))
+        v = tk.Label(c, text="—", font=f_h3, bg=PANEL, fg=INK)
+        v.pack(anchor="w", padx=14)
+        s = tk.Label(c, text="", font=(fam, 8), bg=PANEL, fg=MUTED, justify="left")
+        s.pack(anchor="w", padx=14, pady=(0, 12))
+        hc[key] = (v, s)
+
+    home_tip = card(home)
+    home_tip.pack(fill="x", pady=(12, 0))
+    tk.Label(home_tip, text="안내", font=f_bold, bg=PANEL, fg=BLUE_DARK).pack(anchor="w", padx=14, pady=(10, 2))
+    tk.Label(home_tip, text=("· 위협이 발견되면 화면 위 빨간 배너와 경고 창이 뜨고, [격리] · [제거] · [디바이스에서 허용] 중에서 고를 수 있어요.\n"
+                             "· 정의 업데이트는 https://defender.opencard.uk 에서 최신 시그니처 DB를 받아 옵니다.\n"
+                             "· 시스템 영역 검사·격리처럼 관리자 권한이 필요한 일은 Windows UAC 스타일 동의 창(mungtaengi-uac)을 띄워요."),
+             font=f_small, bg=PANEL, fg=MUTED, justify="left").pack(anchor="w", padx=14, pady=(0, 12))
+
+    # ================= 바이러스 및 위협 방지 페이지 =================
+    prot = pages["protection"]
+    prot_top = card(prot)
+    prot_top.pack(fill="x", pady=(0, 10))
+    prot_head = tk.Frame(prot_top, bg=PANEL)
+    prot_head.pack(fill="x", padx=16, pady=12)
+    prot_status_title = tk.Label(prot_head, text="", font=f_h2, bg=PANEL, fg=GREEN)
+    prot_status_title.pack(side="left")
+    mk_button(prot_head, "빠른 검사", lambda: start_scan("quick", quick_paths()), primary=True).pack(side="right", padx=(6, 0))
+    mk_button(prot_head, "전체 검사", lambda: start_scan("full", ["/"]), small=True).pack(side="right", padx=(6, 0))
+    mk_button(prot_head, "폴더 검사", lambda: choose_folder_scan(), small=True).pack(side="right", padx=(6, 0))
+    mk_button(prot_head, "파일 검사", lambda: choose_file_scan(), small=True).pack(side="right", padx=(6, 0))
+    mk_button(prot_head, "시스템 검사", lambda: system_scan_via_uac(), small=True).pack(side="right", padx=(6, 0))
+
+    prot_scan_bar = tk.Frame(prot, bg=BG)
+    prot_scan_bar.pack(fill="x", pady=(0, 10))
+    scan_progress = ttk.Progressbar(prot_scan_bar, style="MS.Horizontal.TProgressbar", mode="determinate", maximum=100)
+    scan_progress.pack(side="left", fill="x", expand=True)
+    scan_status_lbl = tk.Label(prot_scan_bar, text="", font=f_small, bg=BG, fg=MUTED)
+    scan_status_lbl.pack(side="left", padx=10)
+    cancel_btn = mk_button(prot_scan_bar, "취소", lambda: cancel_scan(), small=True)
+    cancel_btn.pack(side="right")
+    cancel_btn.pack_forget()
+
+    threats_host = tk.Frame(prot, bg=BG)
+    threats_host.pack(fill="both", expand=True)
+    threats_canvas = tk.Canvas(threats_host, bg=BG, highlightthickness=0)
+    threats_scroll = ttk.Scrollbar(threats_host, orient="vertical", command=threats_canvas.yview)
+    threats_inner = tk.Frame(threats_canvas, bg=BG)
+    threats_window = threats_canvas.create_window((0, 0), window=threats_inner, anchor="nw")
+    threats_canvas.configure(yscrollcommand=threats_scroll.set)
+    threats_canvas.pack(side="left", fill="both", expand=True)
+    threats_scroll.pack(side="right", fill="y")
+
+    def _on_threats_conf(event):
+        threats_canvas.configure(scrollregion=threats_canvas.bbox("all"))
+
+    def _on_threats_canvas(event):
+        threats_canvas.itemconfigure(threats_window, width=event.width)
+
+    threats_inner.bind("<Configure>", _on_threats_conf)
+    threats_canvas.bind("<Configure>", _on_threats_canvas)
+
+    # ================= 검사 옵션 페이지 =================
+    sc = pages["scan"]
+    sc_card = card(sc)
+    sc_card.pack(fill="x", pady=(0, 10))
+    tk.Label(sc_card, text="검사 옵션", font=f_h2, bg=PANEL, fg=INK).pack(anchor="w", padx=18, pady=(14, 2))
+    tk.Label(sc_card, text="어떤 범위를 검사할지 골라 주세요 ㅋㅋ", font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w", padx=18)
+    sc_grid = tk.Frame(sc_card, bg=PANEL)
+    sc_grid.pack(fill="x", padx=18, pady=12)
+    for i in range(2):
+        sc_grid.grid_columnconfigure(i, weight=1)
+    scan_options = [
+        ("빠른 검사", "다운로드 · 바탕화면 · /tmp · ~/.local/bin 을 빠르게 훑어요.", lambda: start_scan("quick", quick_paths())),
+        ("전체 검사", "컴퓨터 전체(/)를 꼼꼼히 검사해요. 시간이 좀 걸려요.", lambda: start_scan("full", ["/"])),
+        ("폴더 검사", "폴더 하나를 골라서 검사해요.", lambda: choose_folder_scan()),
+        ("파일 검사", "파일 하나를 골라서 검사해요.", lambda: choose_file_scan()),
+        ("시스템 영역 검사 (관리자)", "/etc · /opt · /usr/local · /var/tmp — mungtaengi-uac 동의 창이 떠요.", lambda: system_scan_via_uac()),
+        ("정의 업데이트", "defender.opencard.uk 에서 최신 시그니처 DB를 받아요.", lambda: do_update_defs()),
+    ]
+    for idx, (title, desc, cmd) in enumerate(scan_options):
+        o = tk.Frame(sc_grid, bg="#fbfcfe", highlightbackground=LINE, highlightthickness=1)
+        o.grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=5, pady=5)
+        tk.Label(o, text=title, font=f_h3, bg="#fbfcfe", fg=INK).pack(anchor="w", padx=12, pady=(10, 0))
+        tk.Label(o, text=desc, font=f_small, bg="#fbfcfe", fg=MUTED, wraplength=330, justify="left").pack(anchor="w", padx=12, pady=(2, 6))
+        mk_button(o, "실행", cmd, primary=True, small=True).pack(anchor="w", padx=12, pady=(0, 10))
+
+    sc_log_card = card(sc)
+    sc_log_card.pack(fill="both", expand=True)
+    tk.Label(sc_log_card, text="검사 로그", font=f_bold, bg=PANEL, fg=INK).pack(anchor="w", padx=14, pady=(10, 4))
+    log_text = tk.Text(sc_log_card, height=8, font=f_mono, bg="#0f1b2d", fg="#e7eefb", relief="flat", state="disabled", wrap="word")
+    log_text.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+
+    # ================= 보호 기록 (격리소 + 검사 기록) 페이지 =================
+    hist = pages["history"]
+    hist_card = card(hist)
+    hist_card.pack(fill="both", expand=True, pady=(0, 10))
+    hh = tk.Frame(hist_card, bg=PANEL)
+    hh.pack(fill="x", padx=16, pady=(12, 6))
+    tk.Label(hh, text="보호 기록 — 격리소", font=f_h2, bg=PANEL, fg=INK).pack(side="left")
+    mk_button(hh, "새로고침", lambda: (refresh_quarantine_list(), refresh_history()), small=True).pack(side="right")
+    tk.Label(hist_card, text="탐지된 파일은 안전하게 압축 격리됩니다. 복원하거나 영구 삭제할 수 있어요.", font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w", padx=16)
+    q_list_frame = tk.Frame(hist_card, bg=PANEL)
+    q_list_frame.pack(fill="both", expand=True, padx=16, pady=10)
+
+    hist2_card = card(hist)
+    hist2_card.pack(fill="x")
+    tk.Label(hist2_card, text="최근 검사 기록", font=f_bold, bg=PANEL, fg=INK).pack(anchor="w", padx=16, pady=(10, 2))
+    history_list = tk.Listbox(hist2_card, height=6, font=f_small, bg="#fbfcfe", fg=INK, relief="flat", highlightthickness=0, activestyle="none")
+    history_list.pack(fill="x", padx=16, pady=(0, 12))
+
+    # ================= 설정 페이지 =================
+    st = pages["settings"]
+    st_canvas = tk.Canvas(st, bg=BG, highlightthickness=0)
+    st_scroll = ttk.Scrollbar(st, orient="vertical", command=st_canvas.yview)
+    st_inner = tk.Frame(st_canvas, bg=BG)
+    st_win = st_canvas.create_window((0, 0), window=st_inner, anchor="nw")
+    st_canvas.configure(yscrollcommand=st_scroll.set)
+    st_canvas.pack(side="left", fill="both", expand=True)
+    st_scroll.pack(side="right", fill="y")
+
+    def _st_conf(_e):
+        st_canvas.configure(scrollregion=st_canvas.bbox("all"))
+
+    def _st_canvas(_e):
+        st_canvas.itemconfigure(st_win, width=_e.width)
+
+    st_inner.bind("<Configure>", _st_conf)
+    st_canvas.bind("<Configure>", _st_canvas)
+
+    st_card1 = card(st_inner)
+    st_card1.pack(fill="x", pady=(0, 10))
+    tk.Label(st_card1, text="바이러스 및 위협 방지 설정", font=f_h2, bg=PANEL, fg=INK).pack(anchor="w", padx=18, pady=(14, 2))
+    tk.Label(st_card1, text="켜고 끄면 바로 저장됩니다.", font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w", padx=18, pady=(0, 8))
+
+    def mk_switch(parent, key, title, desc):
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", padx=18, pady=6)
+        var = tk.BooleanVar(value=bool(config.get(key)))
+        cb = tk.Checkbutton(row, text=title, variable=var, font=f_bold, bg=PANEL, fg=INK, activebackground=PANEL,
+                            selectcolor=PANEL, highlightthickness=0, anchor="w")
+        cb.pack(anchor="w")
+        tk.Label(row, text=desc, font=f_small, bg=PANEL, fg=MUTED, wraplength=720, justify="left").pack(anchor="w", padx=(26, 0))
+
+        def on_toggle():
+            config[key] = bool(var.get())
+            save_config(config)
+            refresh_home()
+            if key == "realtime_protection":
+                sync_realtime()
+        cb.configure(command=on_toggle)
+        return var
+
+    rt_var = mk_switch(st_card1, "realtime_protection", "실시간 감시",
+                       "다운로드·바탕화면·/tmp 에 새로 생기거나 바뀐 파일을 자동으로 검사합니다 ㅋㅋ")
+    cloud_var = mk_switch(st_card1, "cloud_protection", "클라우드 기반 보호",
+                          "실행 파일·스크립트의 SHA-256 해시를 defender.opencard.uk 클라우드 평판에 물어봅니다.")
+    sample_var = mk_switch(st_card1, "auto_sample_submission", "자동 샘플 제출",
+                           "탐지된 파일의 해시·위협 이름·크기만 클라우드로 자동 신고합니다(파일 내용·전체 경로는 전송하지 않아요).")
+    tk.Label(st_card1, text="", bg=PANEL).pack(pady=4)
+
+    st_card2 = card(st_inner)
+    st_card2.pack(fill="x")
+    tk.Label(st_card2, text="제외 (Exclusions)", font=f_h2, bg=PANEL, fg=INK).pack(anchor="w", padx=18, pady=(14, 2))
+    tk.Label(st_card2, text="검사하지 않을 폴더/파일과 확장자를 추가하거나 삭제할 수 있어요. 허용한 항목은 위협으로 잡히지 않습니다.",
+             font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w", padx=18)
+    excl_listbox = tk.Listbox(st_card2, height=6, font=f_base, bg="#fbfcfe", fg=INK, selectbackground=BLUE_SOFT,
+                              selectforeground=INK, relief="flat", highlightthickness=1, highlightbackground=LINE, activestyle="none")
+    excl_listbox.pack(fill="x", padx=18, pady=(8, 6))
+    excl_entry_row = tk.Frame(st_card2, bg=PANEL)
+    excl_entry_row.pack(fill="x", padx=18, pady=(0, 8))
+    excl_entry = tk.Entry(excl_entry_row, font=f_base, relief="flat", highlightthickness=1, highlightbackground="#c6cfdd", highlightcolor=BLUE, bg="#fbfcfe")
+    excl_entry.pack(side="left", fill="x", expand=True, ipady=4)
+    excl_entry.insert(0, "폴더 경로 또는 확장자(예: .iso)")
+
+    def _excl_focus_in(_e):
+        if excl_entry.get() == "폴더 경로 또는 확장자(예: .iso)":
+            excl_entry.delete(0, "end")
+
+    def _excl_focus_out(_e):
+        if not excl_entry.get().strip():
+            excl_entry.insert(0, "폴더 경로 또는 확장자(예: .iso)")
+
+    excl_entry.bind("<FocusIn>", _excl_focus_in)
+    excl_entry.bind("<FocusOut>", _excl_focus_out)
+
+    def add_exclusion_path():
+        raw = excl_entry.get().strip()
+        if not raw or raw.startswith("폴더 경로"):
+            return
+        if raw.startswith(".") and "/" not in raw and " " not in raw:
+            add_exclusion_ext(raw)
+            return
+        p = os.path.abspath(os.path.expanduser(raw))
+        if p not in config["exclusions"]["paths"]:
+            config["exclusions"]["paths"].append(p)
+            save_config(config)
+        excl_entry.delete(0, "end")
+        refresh_settings()
+        refresh_home()
+
+    def add_exclusion_ext(ext=None):
+        if ext is None:
+            ext = excl_entry.get().strip()
+        if not ext or "/" in ext or " " in ext:
+            return
+        ext = ext.lower()
+        if not ext.startswith("."):
+            ext = "." + ext
+        if ext not in config["exclusions"]["extensions"]:
+            config["exclusions"]["extensions"].append(ext)
+            save_config(config)
+        excl_entry.delete(0, "end")
+        refresh_settings()
+        refresh_home()
+
+    def remove_exclusion():
+        sel = excl_listbox.curselection()
+        if not sel:
+            return
+        text = excl_listbox.get(sel[0])
+        if text.startswith("[폴더] "):
+            target = text[len("[폴더] "):]
+            config["exclusions"]["paths"] = [p for p in config["exclusions"]["paths"] if p != target]
+        elif text.startswith("[확장자] "):
+            target = text[len("[확장자] "):]
+            config["exclusions"]["extensions"] = [e for e in config["exclusions"]["extensions"] if e != target]
+        save_config(config)
+        refresh_settings()
+        refresh_home()
+
+    def choose_folder_exclusion():
+        d = filedialog.askdirectory(parent=root, title="제외할 폴더 선택")
+        if d:
+            p = os.path.abspath(d)
+            if p not in config["exclusions"]["paths"]:
+                config["exclusions"]["paths"].append(p)
+                save_config(config)
+            refresh_settings()
+            refresh_home()
+
+    mk_button(excl_entry_row, "폴더 추가", add_exclusion_path, small=True, primary=True).pack(side="left", padx=(8, 0))
+    mk_button(excl_entry_row, "확장자 추가", lambda: add_exclusion_ext(None), small=True).pack(side="left", padx=(6, 0))
+    mk_button(excl_entry_row, "선택 삭제", remove_exclusion, small=True, danger=True).pack(side="left", padx=(6, 0))
+    mk_button(excl_entry_row, "폴더 찾아보기…", choose_folder_exclusion, small=True).pack(side="left", padx=(6, 0))
+    tk.Label(st_card2, text="", bg=PANEL).pack(pady=4)
+
+    # ================= 정보 페이지 =================
+    ab = pages["about"]
+    ab_card = card(ab)
+    ab_card.pack(fill="x")
+    tk.Label(ab_card, text=APP_NAME, font=f_h2, bg=PANEL, fg=INK).pack(anchor="w", padx=18, pady=(14, 2))
+    about_labels = {}
+    for key, title in [("version", "앱 버전"), ("def", "정의 버전"), ("updated", "정의 업데이트"), ("api", "클라우드 API 상태"),
+                       ("data", "데이터 폴더"), ("sigpath", "시그니처 캐시"), ("quarantine", "격리소")]:
+        row = tk.Frame(ab_card, bg=PANEL)
+        row.pack(fill="x", padx=18, pady=4)
+        tk.Label(row, text=title, width=16, anchor="w", font=f_small, bg=PANEL, fg=MUTED).pack(side="left")
+        v = tk.Label(row, text="—", anchor="w", font=f_base, bg=PANEL, fg=INK)
+        v.pack(side="left", fill="x", expand=True)
+        about_labels[key] = v
+    tk.Label(ab_card, text="", bg=PANEL).pack(pady=6)
+
+    # ================= 상태/알림 =================
+    def refresh_status_banner():
+        if threats:
+            banner_lbl.configure(text=f"위협이 발견되었습니다 — 지금 조치 필요 ({len(threats)}건)")
+            banner.grid()
+        else:
+            banner.grid_remove()
+
+    def refresh_home():
+        global_threats = len(threats)
+        hero_canvas.delete("all")
+        draw_shield(hero_canvas, 78, ok=global_threats == 0)
+        if global_threats:
+            home_title.configure(text=f"조치 필요 — 위협 {global_threats}개", fg=RED)
+            home_phrase.configure(text=random.choice(THREAT_PHRASES))
+        else:
+            home_title.configure(text="조치가 필요하지 않습니다", fg=GREEN)
+            home_phrase.configure(text=random.choice(SAFE_PHRASES))
+
+        last = state["last_scan"]
+        if last:
+            meta = f"마지막 검사: {local_str(last.get('time'))} · 검사한 파일 {last.get('files', 0)}개 · 위협 {last.get('threats', 0)}개 · 정의 버전 {store.info()['version']}"
+        else:
+            meta = f"마지막 검사: 아직 없음 · 정의 버전 {store.info()['version']}"
+        home_meta.configure(text=meta)
+
+        v, s = hc["protect"]
+        if global_threats:
+            v.configure(text=f"조치 필요 ({global_threats})", fg=RED)
+            s.configure(text="위협을 격리하거나 제거해 주세요")
+        else:
+            v.configure(text="정상", fg=GREEN)
+            s.configure(text="실시간 감시가 잘 지켜보고 있어요")
+
+        v, s = hc["realtime"]
+        if config["realtime_protection"]:
+            v.configure(text="켜짐", fg=GREEN)
+            s.configure(text="Downloads · Desktop · /tmp 자동 감시")
+        else:
+            v.configure(text="꺼짐", fg=MUTED)
+            s.configure(text="설정에서 다시 켤 수 있어요")
+
+        v, s = hc["cloud"]
+        if config["cloud_protection"]:
+            v.configure(text="켜짐", fg=GREEN)
+            s.configure(text="실행 파일·스크립트 해시 평판 조회")
+        else:
+            v.configure(text="꺼짐", fg=MUTED)
+            s.configure(text="클라우드 평판 조회 안 함")
+
+        v, s = hc["quarantine"]
+        n = len(q.entries())
+        v.configure(text=f"{n}개", fg=INK)
+        s.configure(text="보호 기록에서 복원·삭제 가능")
+        refresh_status_banner()
+
+    def refresh_threats():
+        for w in threats_inner.winfo_children():
+            w.destroy()
+        if not threats:
+            okc = card(threats_inner)
+            okc.pack(fill="x", pady=4)
+            tk.Label(okc, text="현재 활성 위협이 없습니다", font=f_h2, bg=PANEL, fg=GREEN).pack(anchor="w", padx=18, pady=(16, 2))
+            tk.Label(okc, text=f"{random.choice(SAFE_PHRASES)} — 새 위협이 생기면 여기에 나타나요.", font=f_base, bg=PANEL, fg=MUTED).pack(anchor="w", padx=18, pady=(0, 16))
+            prot_status_title.configure(text="조치가 필요하지 않습니다", fg=GREEN)
+        else:
+            prot_status_title.configure(text=f"조치 필요 — 위협 {len(threats)}개", fg=RED)
+            for t in list(threats):
+                tc = card(threats_inner)
+                tc.pack(fill="x", pady=5)
+                top = tk.Frame(tc, bg=PANEL)
+                top.pack(fill="x", padx=14, pady=(10, 0))
+                sev = SEVERITY_KO.get(t.get("severity"), t.get("severity"))
+                verdict = VERDICT_KO.get(t.get("verdict"), t.get("verdict"))
+                badge_bg = RED_SOFT if t.get("verdict") == "malicious" else AMBER_SOFT
+                badge_fg = RED if t.get("verdict") == "malicious" else AMBER
+                tk.Label(top, text=f"{sev} · {verdict}", font=(fam, 8, "bold"), bg=badge_bg, fg=badge_fg, padx=8, pady=2).pack(side="left")
+                tk.Label(top, text=f"  {t['threat_name']}", font=f_h3, bg=PANEL, fg=INK).pack(side="left")
+                tk.Label(tc, text=t["path"], font=f_mono, bg=PANEL, fg=MUTED, wraplength=760, justify="left").pack(anchor="w", padx=14, pady=(4, 0))
+                if t.get("description"):
+                    tk.Label(tc, text=t["description"], font=f_small, bg=PANEL, fg=MUTED, wraplength=760, justify="left").pack(anchor="w", padx=14, pady=(2, 0))
+                tk.Label(tc, text=f"SHA-256 {t['sha256']} · 출처 {t.get('source')}" + (f" · {t.get('pattern_id')}" if t.get("pattern_id") else ""), font=(fam, 8), bg=PANEL, fg="#7c8799").pack(anchor="w", padx=14, pady=(2, 4))
+                row = tk.Frame(tc, bg=PANEL)
+                row.pack(fill="x", padx=14, pady=(0, 12))
+                mk_button(row, "격리", lambda tt=t: action_quarantine(tt), primary=True, small=True).pack(side="left", padx=(0, 6))
+                mk_button(row, "제거", lambda tt=t: action_remove(tt), danger=True, small=True).pack(side="left", padx=(0, 6))
+                mk_button(row, "디바이스에서 허용", lambda tt=t: action_allow(tt), small=True).pack(side="left", padx=(0, 6))
+                mk_button(row, "나중에", lambda tt=t: dismiss_threat(tt), small=True).pack(side="left")
+        refresh_status_banner()
+        refresh_home()
+
+    def add_threat(t: dict) -> bool:
+        key = (t["path"], t["sha256"])
+        if any((x["path"], x["sha256"]) == key for x in threats):
+            return False
+        threats.append(t)
+        return True
+
+    def dismiss_threat(t):
+        threats[:] = [x for x in threats if not (x["path"] == t["path"] and x["sha256"] == t["sha256"])]
+        refresh_threats()
+
+    # ---- 격리/제거/허용 ---------------------------------------------------------
+    def _run_admin_json(subcmd: str, timeout: float = 300) -> tuple[int, dict | None, str]:
+        inner = f"{shlex.quote(defender_exe())} {subcmd} --json"
+        if _sudo_nopasswd_available():
+            inner = "sudo -n " + inner
+        title = "뭉탱이 Defender — 관리자 권한 필요"
+        res = run_admin_uac(title, inner, timeout=timeout)
+        out = (res.stdout or "").strip()
+        data = None
+        if out:
+            try:
+                data = json.loads(out)
+            except Exception:
+                data = None
+        return res.returncode, data, (res.stderr or "").strip()
+
+    def action_quarantine(t: dict):
+        try:
+            entry = q.add_file(t["path"], t)
+            result_msg = f"격리 완료: {t['path']}\n격리 ID: {entry['id']}\n\n어머! 안전하게 격리했어요 ㅋㅋ"
+        except PermissionError:
+            # 관리자 권한이 필요한 위치 → mungtaengi-uac 동의 창
+            rc, data, err = _run_admin_json(f"--quarantine {shlex.quote(t['path'])} --no-report")
+            if rc != 0 or not (data or {}).get("ok"):
+                messagebox.showwarning("격리 실패", f"격리하지 못했어요.\n{(data or {}).get('message') or err or '사용자가 취소했거나 권한이 없습니다.'}", parent=root)
+                return
+            result_msg = f"격리 완료 (관리자): {t['path']}\n격리 ID: {(data.get('entry') or {}).get('id', '?')}\n\n어머! 안전하게 격리했어요 ㅋㅋ"
+        except QuarantineError as exc:
+            messagebox.showwarning("격리 실패", str(exc), parent=root)
+            return
+        threats[:] = [x for x in threats if not (x["path"] == t["path"] and x["sha256"] == t["sha256"])]
+        refresh_threats()
+        refresh_quarantine_list()
+        messagebox.showinfo("격리 완료", result_msg, parent=root)
+
+    def action_remove(t: dict):
+        if not messagebox.askyesno("제거 확인", f"이 파일을 디바이스에서 완전히 삭제할까요?\n\n{t['path']}\n({t['threat_name']})", parent=root):
+            return
+        try:
+            os.unlink(t["path"])
+        except PermissionError:
+            rc, data, err = _run_admin_json(f"--remove-file {shlex.quote(t['path'])} --no-report")
+            if rc != 0 or not (data or {}).get("ok"):
+                messagebox.showwarning("제거 실패", f"삭제하지 못했어요.\n{(data or {}).get('message') or err or '권한이 없습니다.'}", parent=root)
+                return
+        except OSError as exc:
+            messagebox.showwarning("제거 실패", str(exc), parent=root)
+            return
+        threats[:] = [x for x in threats if not (x["path"] == t["path"] and x["sha256"] == t["sha256"])]
+        refresh_threats()
+        messagebox.showinfo("제거 완료", f"디바이스에서 제거했어요 ㅋㅋ\n{t['path']}", parent=root)
+
+    def action_allow(t: dict):
+        p = os.path.abspath(t["path"])
+        if p not in config["exclusions"]["paths"]:
+            config["exclusions"]["paths"].append(p)
+            save_config(config)
+        threats[:] = [x for x in threats if not (x["path"] == t["path"] and x["sha256"] == t["sha256"])]
+        refresh_threats()
+        refresh_settings()
+        messagebox.showinfo("디바이스에서 허용", f"이 파일을 제외(허용) 목록에 추가했어요.\n앞으로 이 경로는 검사하지 않습니다.\n\n{p}", parent=root)
+
+    # ---- 경고 팝업 (Windows 보안 스타일) -----------------------------------------
+    def show_threat_popup(new_threats: list[dict]):
+        if not new_threats:
+            return
+        t = new_threats[0]
+        pop = tk.Toplevel(root)
+        pop.title(f"{APP_NAME} — 위협이 발견되었습니다")
+        pop.configure(bg=PANEL)
+        pop.geometry("560x420")
+        pop.resizable(False, False)
+        pop.transient(root)
+        try:
+            pop.attributes("-topmost", True)
+        except Exception:
+            pass
+        # 상단 빨간 배너
+        head = tk.Frame(pop, bg=RED)
+        head.pack(fill="x")
+        tk.Label(head, text="!", font=(fam, 28, "bold"), bg=RED, fg="white").pack(side="left", padx=(16, 8), pady=10)
+        hcol = tk.Frame(head, bg=RED)
+        hcol.pack(side="left", fill="x", expand=True)
+        tk.Label(hcol, text="위협이 발견되었습니다 — 지금 조치 필요", font=(fam, 13, "bold"), bg=RED, fg="white").pack(anchor="w")
+        more = f" (외 {len(new_threats) - 1}건)" if len(new_threats) > 1 else ""
+        tk.Label(hcol, text=f"{random.choice(THREAT_PHRASES)}{more}", font=f_small, bg=RED, fg="#ffe3e6").pack(anchor="w")
+        body = tk.Frame(pop, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=18, pady=12)
+        sev = SEVERITY_KO.get(t.get("severity"), t.get("severity"))
+        verdict = VERDICT_KO.get(t.get("verdict"), t.get("verdict"))
+        tk.Label(body, text=t["threat_name"], font=f_h2, bg=PANEL, fg=INK).pack(anchor="w")
+        tk.Label(body, text=f"심각도: {sev} ({verdict}) · {t['threat_name']} · 출처: {t.get('source')}", font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w", pady=(0, 6))
+        tk.Label(body, text="경로", font=f_small, bg=PANEL, fg=MUTED).pack(anchor="w")
+        tk.Label(body, text=t["path"], font=f_mono, bg="#fbfcfe", fg=INK, wraplength=510, justify="left", anchor="w", padx=8, pady=6).pack(anchor="w", fill="x")
+        if t.get("description"):
+            tk.Label(body, text=t["description"], font=f_base, bg=PANEL, fg=INK, wraplength=510, justify="left").pack(anchor="w", pady=(8, 0))
+        tk.Label(body, text=f"SHA-256: {t['sha256']}", font=(fam, 8), bg=PANEL, fg="#7c8799").pack(anchor="w", pady=(8, 0))
+        btns = tk.Frame(body, bg=PANEL)
+        btns.pack(side="bottom", fill="x", pady=(10, 0))
+
+        def do_and_close(fn, th):
+            pop.grab_release()
+            pop.destroy()
+            fn(th)
+
+        mk_button(btns, "격리", lambda: do_and_close(action_quarantine, t), primary=True).pack(side="left", padx=(0, 6))
+        mk_button(btns, "제거", lambda: do_and_close(action_remove, t), danger=True).pack(side="left", padx=(0, 6))
+        mk_button(btns, "디바이스에서 허용", lambda: do_and_close(action_allow, t)).pack(side="left", padx=(0, 6))
+        mk_button(btns, "닫기", lambda: (pop.grab_release(), pop.destroy())).pack(side="right")
+
+        def _center():
+            pop.update_idletasks()
+            try:
+                x = root.winfo_rootx() + (root.winfo_width() - pop.winfo_width()) // 2
+                y = root.winfo_rooty() + (root.winfo_height() - pop.winfo_height()) // 2
+                pop.geometry(f"+{max(0, x)}+{max(0, y)}")
+            except Exception:
+                pass
+            try:
+                pop.grab_set()
+                pop.focus_force()
+            except Exception:
+                pass
+        pop.after(50, _center)
+
+    # ---- 검사 실행 ---------------------------------------------------------------
+    def log(msg: str):
+        try:
+            log_text.configure(state="normal")
+            log_text.insert("end", msg + "\n")
+            log_text.see("end")
+            log_text.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _finish_scan(result: dict):
+        state["scanning"] = False
+        cancel_btn.pack_forget()
+        lost = result["kind"]
+        names = {"quick": "빠른 검사", "full": "전체 검사", "custom": "지정 검사", "system": "시스템 영역 검사", "realtime": "실시간 감시"}
+        scan_progress.configure(value=100 if not result.get("canceled") else scan_progress["value"])
+        scan_status_lbl.configure(text=f"{names.get(lost, lost)} 완료 · 파일 {result['files_scanned']}개 · 위협 {result['threat_count']}개 · {result['duration_seconds']}초")
+        new_ones = []
+        for t in result["threats"]:
+            if add_threat(t):
+                new_ones.append(t)
+        state["last_scan"] = {"time": result["finished_at"], "kind": lost, "files": result["files_scanned"],
+                              "threats": result["threat_count"], "duration": result["duration_seconds"]}
+        config["last_scan"] = state["last_scan"]
+        try:
+            save_config(config)
+            append_history({"time": result["finished_at"], "kind": lost, "files": result["files_scanned"],
+                            "threats": result["threat_count"], "duration": result["duration_seconds"], "clean": result["clean"]})
+        except Exception:
+            pass
+        if result["threat_count"]:
+            log(f"[위협] {result['threat_count']}개 발견!  {random.choice(THREAT_PHRASES)}")
+            for t in result["threats"]:
+                log(f"   · {t['threat_name']} [{SEVERITY_KO.get(t.get('severity'))}] {t['path']}")
+        else:
+            log(f"[정상] 조치가 필요하지 않습니다 — {random.choice(SAFE_PHRASES)}")
+        refresh_threats()
+        refresh_history()
+        if new_ones:
+            show_threat_popup(new_ones)
+
+    def start_scan(kind: str, paths: list[str], via_uac: bool = False):
+        if state["scanning"]:
+            messagebox.showinfo(APP_NAME, "이미 검사가 진행 중이에요 ㅋㅋ", parent=root)
+            return
+        if via_uac:
+            system_scan_via_uac()
+            return
+        state["scanning"] = True
+        cancel = threading.Event()
+        state["cancel"] = cancel
+        scan_progress.configure(value=0, maximum=100)
+        scan_status_lbl.configure(text="검사 준비 중…")
+        cancel_btn.pack(side="right")
+        log(f"▶ 검사 시작: {kind} · {', '.join(paths[:3])}{' …' if len(paths) > 3 else ''}")
+
+        def progress(done, path):
+            # 백그라운드 스레드 → 메인 스레드로
+            root.after(0, lambda: (scan_status_lbl.configure(text=f"검사 중… {done}개 · {os.path.basename(path)[:34] if path else ''}"),
+                                   scan_progress.configure(value=(scan_progress["value"] + 1) % 95)))
+
+        def worker():
+            try:
+                scanner = Scanner(store, config, progress=progress, cancel_event=cancel)
+                result = scanner.scan_paths(paths, kind)
+            except Exception as exc:  # noqa: BLE001
+                def fail():
+                    state["scanning"] = False
+                    cancel_btn.pack_forget()
+                    scan_status_lbl.configure(text="검사 오류")
+                    log(f"[오류] 검사 오류: {exc}")
+                    messagebox.showwarning(APP_NAME, f"검사 중 오류가 났어요: {exc}", parent=root)
+                root.after(0, fail)
+                return
+            root.after(0, lambda: _finish_scan(result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def cancel_scan():
+        try:
+            state["cancel"].set()
+            scan_status_lbl.configure(text="취소하는 중…")
+        except Exception:
+            pass
+
+    def choose_folder_scan():
+        d = filedialog.askdirectory(parent=root, title="검사할 폴더 선택")
+        if d:
+            start_scan("custom", [d])
+
+    def choose_file_scan():
+        f = filedialog.askopenfilename(parent=root, title="검사할 파일 선택")
+        if f:
+            start_scan("custom", [f])
+
+    def system_scan_via_uac():
+        if state["scanning"]:
+            messagebox.showinfo(APP_NAME, "이미 검사가 진행 중이에요 ㅋㅋ", parent=root)
+            return
+        if not uac_available():
+            start_scan("system", [p for p in SYSTEM_SCAN_PATHS if os.path.exists(p)])
+            return
+        inner = f"{shlex.quote(defender_exe())} --system-scan --json --no-report"
+        if _sudo_nopasswd_available():
+            inner = "sudo -n " + inner
+        log("[Defender] 시스템 영역 검사 — mungtaengi-uac 동의 창을 기다리는 중…")
+        scan_status_lbl.configure(text="관리자 동의를 기다리는 중…")
+
+        def worker():
+            try:
+                res = run_admin_uac("뭉탱이 Defender — 시스템 영역 검사", inner, timeout=900)
+            except Exception as exc:  # noqa: BLE001
+                root.after(0, lambda: messagebox.showwarning(APP_NAME, f"관리자 검사 실행 실패: {exc}", parent=root))
+                return
+            out = (res.stdout or "").strip()
+            data = None
+            if out:
+                try:
+                    data = json.loads(out[out.find("{"):])
+                except Exception:
+                    data = None
+            if res.returncode == EXIT_THREAT or (data and data.get("threat_count")):
+                if data is None:
+                    data = {"kind": "system", "paths": SYSTEM_SCAN_PATHS, "started_at": now_iso(), "finished_at": now_iso(),
+                            "duration_seconds": 0, "files_scanned": 0, "files_skipped": 0, "errors": 0,
+                            "threats": [], "threat_count": 0, "clean": True, "canceled": False, "definition_version": store.info()["version"]}
+                root.after(0, lambda: _finish_scan(data))
+            elif res.returncode == 0 and data:
+                root.after(0, lambda: _finish_scan(data))
+            else:
+                msg = (res.stderr or "").strip() or "사용자가 취소했거나 권한이 없습니다."
+                root.after(0, lambda: (scan_status_lbl.configure(text="관리자 검사 취소됨"), log(f"[Defender] 시스템 검사 취소: {msg}")))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_update_defs():
+        if state.get("updating"):
+            return
+        state["updating"] = True
+        log("[정의] 정의 업데이트 중… defender.opencard.uk")
+        scan_status_lbl.configure(text="정의 업데이트 중…")
+
+        def worker():
+            try:
+                info = store.update()
+            except UpdateError as exc:
+                root.after(0, lambda: (state.__setitem__("updating", False), log(f"[오류] 정의 업데이트 실패: {exc}"),
+                                       scan_status_lbl.configure(text="정의 업데이트 실패"),
+                                       messagebox.showwarning(APP_NAME, f"정의 업데이트 실패: {exc}\n\n기존 정의를 그대로 사용해요.", parent=root)))
+                return
+
+            def done():
+                state["updating"] = False
+                log(f"[정상] 정의 업데이트 완료: v{info['version']} (해시 {info['hash_count']} · 패턴 {info['pattern_count']})")
+                scan_status_lbl.configure(text=f"정의 v{info['version']} 적용됨")
+                refresh_home()
+                refresh_about()
+                messagebox.showinfo(APP_NAME, f"정의 업데이트 완료! ㅋㅋ\n\n버전: v{info['version']}\n시그니처: 해시 {info['hash_count']} · 패턴 {info['pattern_count']} (총 {info['signature_count']}개)", parent=root)
+            root.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---- 보호 기록 (격리소) -------------------------------------------------------
+    def refresh_quarantine_list():
+        for w in q_list_frame.winfo_children():
+            w.destroy()
+        entries = q.entries()
+        if not entries:
+            tk.Label(q_list_frame, text="격리된 항목이 없습니다 ㅋㅋ", font=f_base, bg=PANEL, fg=MUTED).pack(anchor="w", pady=10)
+            return
+        for e in entries:
+            row = card(q_list_frame)
+            row.pack(fill="x", pady=4)
+            top = tk.Frame(row, bg=PANEL)
+            top.pack(fill="x", padx=12, pady=(8, 0))
+            tk.Label(top, text=e.get("threat_name", "Unknown"), font=f_h3, bg=PANEL, fg=INK).pack(side="left")
+            tk.Label(top, text=f"  [{e['id']}] · {SEVERITY_KO.get(e.get('severity'), e.get('severity'))} · {_human_size(e.get('size'))}", font=f_small, bg=PANEL, fg=MUTED).pack(side="left")
+            tk.Label(row, text=f"원본: {e['original_path']}", font=f_mono, bg=PANEL, fg=MUTED, wraplength=720, justify="left").pack(anchor="w", padx=12, pady=(2, 0))
+            tk.Label(row, text=f"격리 시각: {local_str(e.get('quarantined_at'))} · SHA-256 {e.get('sha256', '')[:24]}…", font=(fam, 8), bg=PANEL, fg="#7c8799").pack(anchor="w", padx=12)
+            btns = tk.Frame(row, bg=PANEL)
+            btns.pack(fill="x", padx=12, pady=(4, 8))
+            mk_button(btns, "복원", lambda ee=e: restore_entry(ee), small=True, primary=True).pack(side="left", padx=(0, 6))
+            mk_button(btns, "영구 삭제", lambda ee=e: delete_entry(ee), small=True, danger=True).pack(side="left")
+
+    def restore_entry(e):
+        try:
+            res = q.restore(e["id"])
+        except QuarantineError as exc:
+            messagebox.showwarning("복원 실패", str(exc), parent=root)
+            return
+        refresh_quarantine_list()
+        refresh_home()
+        messagebox.showinfo("복원 완료", f"복원했어요 ㅋㅋ\n{res['restored_to']}", parent=root)
+
+    def delete_entry(e):
+        if not messagebox.askyesno("영구 삭제", f"격리된 파일을 영구 삭제할까요? 되돌릴 수 없어요.\n\n{e.get('threat_name')}\n{e['original_path']}", parent=root):
+            return
+        try:
+            q.delete(e["id"])
+        except QuarantineError as exc:
+            messagebox.showwarning("삭제 실패", str(exc), parent=root)
+            return
+        refresh_quarantine_list()
+        refresh_home()
+
+    def refresh_history():
+        history_list.delete(0, "end")
+        h = load_history()
+        if not h["scans"]:
+            history_list.insert("end", "아직 검사 기록이 없습니다 ㅋㅋ")
+            return
+        names = {"quick": "빠른 검사", "full": "전체 검사", "custom": "지정 검사", "system": "시스템 영역 검사", "realtime": "실시간 감시"}
+        for s in h["scans"][:10]:
+            mark = "[안전]" if s.get("clean") else "[위협]"
+            history_list.insert("end", f"{mark} {local_str(s.get('time'))} · {names.get(s.get('kind'), s.get('kind'))} · 파일 {s.get('files')}개 · 위협 {s.get('threats')}개 · {s.get('duration')}초")
+
+    # ---- 설정 새로고침 -------------------------------------------------------------
+    def refresh_settings():
+        excl_listbox.delete(0, "end")
+        for p in config["exclusions"]["paths"]:
+            excl_listbox.insert("end", f"[폴더] {p}")
+        for e in config["exclusions"]["extensions"]:
+            excl_listbox.insert("end", f"[확장자] {e}")
+        if not config["exclusions"]["paths"] and not config["exclusions"]["extensions"]:
+            excl_listbox.insert("end", "(제외 항목 없음)")
+
+    # ---- 정보 새로고침 -------------------------------------------------------------
+    def refresh_about():
+        info = store.info()
+        about_labels["version"].configure(text=f"{VERSION} ({APP_NAME_EN})")
+        about_labels["def"].configure(text=f"{info['version']} — 해시 {info['hash_count']} · 패턴 {info['pattern_count']} · 총 {info['signature_count']}개")
+        about_labels["updated"].configure(text=f"{local_str(info['updated_at'])} ({'로컬 캐시' if info['source'] == 'cache' else '내장 기본값'})")
+        about_labels["api"].configure(text={True: "정상", False: "연결 실패", None: "확인 중…"}.get(state["api_ok"], "—") + f" · {api_base()}")
+        about_labels["data"].configure(text=get_data_dir())
+        about_labels["sigpath"].configure(text=sig_path())
+        about_labels["quarantine"].configure(text=f"{q.root} ({len(q.entries())}개)")
+
+    # ---- 연결 상태 / API 확인 --------------------------------------------------------
+    def check_api():
+        def worker():
+            ok = False
+            try:
+                status, _ = http_json_request(f"{api_base()}/api/v1/health", timeout=6, max_bytes=16 * 1024)
+                ok = status == 200
+            except Exception:
+                ok = False
+
+            def done():
+                state["api_ok"] = ok
+                if ok:
+                    conn_pill.configure(text="연결됨 · API 정상", bg=GREEN_SOFT, fg=GREEN)
+                    api_dot.configure(text="● API 정상", fg=GREEN)
+                else:
+                    conn_pill.configure(text="오프라인 · 로컬 정의 사용", bg=AMBER_SOFT, fg=AMBER)
+                    api_dot.configure(text="● API 연결 안 됨", fg=AMBER)
+                if pages["about"].winfo_ismapped():
+                    refresh_about()
+            root.after(0, done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---- 실시간 감시 ---------------------------------------------------------------
+    WATCH_DIRS = ["~/Downloads", "~/Desktop", "/tmp"]
+
+    def rt_loop():
+        while not state["rt_stop"].wait(2.5):
+            if not config.get("realtime_protection"):
+                continue
+            try:
+                now = time.time()
+                since = state.get("rt_last", now)
+                candidates = []
+                for d in WATCH_DIRS:
+                    base = os.path.abspath(os.path.expanduser(d))
+                    if not os.path.isdir(base):
+                        continue
+                    try:
+                        with os.scandir(base) as it:
+                            for de in it:
+                                try:
+                                    if not de.is_file(follow_symlinks=False):
+                                        continue
+                                    st = de.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if st.st_size == 0 or st.st_size > REALTIME_MAX_FILE_SIZE:
+                                    continue
+                                if st.st_mtime < since - 1.0:
+                                    continue
+                                fp = de.path
+                                sig = (st.st_mtime_ns, st.st_size)
+                                if state["rt_seen"].get(fp) == sig:
+                                    continue
+                                state["rt_seen"][fp] = sig
+                                candidates.append(fp)
+                                if len(candidates) >= 40:
+                                    break
+                    except OSError:
+                        continue
+                state["rt_last"] = now
+                if state["rt_seen"] and len(state["rt_seen"]) > 4000:
+                    state["rt_seen"] = dict(list(state["rt_seen"].items())[-2000:])
+                if not candidates:
+                    continue
+                scanner = Scanner(store, {**config, "realtime_protection": False}, max_file_size=REALTIME_MAX_FILE_SIZE)
+                found = scanner.scan_realtime_files(candidates)
+                if found:
+                    root.after(0, lambda ff=found: on_realtime_threats(ff))
+            except Exception:
+                continue
+
+    def on_realtime_threats(found: list[dict]):
+        new_ones = [t for t in found if add_threat(t)]
+        if not new_ones:
+            return
+        log(f"[위협] 실시간 감시: 위협 {len(new_ones)}개 발견 — {new_ones[0]['path']}")
+        refresh_threats()
+        show_threat_popup(new_ones)
+
+    def sync_realtime():
+        if not config.get("realtime_protection"):
+            return
+        state["rt_last"] = time.time()
+        if state["rt_thread"] is None or not state["rt_thread"].is_alive():
+            state["rt_stop"].clear()
+            state["rt_thread"] = threading.Thread(target=rt_loop, daemon=True)
+            state["rt_thread"].start()
+
+    # ---- 시작 ----------------------------------------------------------------------
+    refresh_home()
+    refresh_threats()
+    refresh_settings()
+    refresh_about()
+    refresh_quarantine_list()
+    refresh_history()
+    show_page("home")
+    log(f"[Defender] {APP_NAME} v{VERSION} 시작 — 정의 {store.info()['version']} ({store.info()['signature_count']}개 시그니처)")
+    check_api()
+    sync_realtime()
+
+    def on_close():
+        state["rt_stop"].set()
+        try:
+            state["cancel"].set()
+        except Exception:
+            pass
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+
+    # 주기적 API 상태 갱신 (60초)
+    def periodic():
+        check_api()
+        root.after(60000, periodic)
+
+    root.after(60000, periodic)
+
+    # 창 아이콘 (설치돼 있으면 svg 대신 기본 사용)
+    try:
+        root.eval("tk::PlaceWindow . center")
+    except Exception:
+        pass
+
+    root.mainloop()
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="mungtaengi-defender",
+        description=f"{APP_NAME} ({APP_NAME_EN}) v{VERSION} — 뭉탱이 리눅스 기본 보안 앱 (Windows 보안 스타일)",
+        add_help=True,
+    )
+    p.add_argument("--version", action="store_true", help="버전 출력")
+    p.add_argument("--gui", action="store_true", help="GUI 보안 센터 실행")
+    p.add_argument("--quick", action="store_true", help="빠른 검사")
+    p.add_argument("--full", action="store_true", help="전체 검사")
+    p.add_argument("--system-scan", action="store_true", help="시스템 영역 검사 (/etc /opt /usr/local /var/tmp)")
+    p.add_argument("--scan", action="append", metavar="PATH", help="지정 폴더/파일 검사 (여러 번 가능)")
+    p.add_argument("--update-defs", action="store_true", help="정의 업데이트")
+    p.add_argument("--status", action="store_true", help="상태 요약")
+    p.add_argument("--json", action="store_true", help="결과를 JSON으로 출력")
+    p.add_argument("--no-report", action="store_true", help="자동 리포트 생략")
+    p.add_argument("--no-record", action="store_true", help="검사 기록 저장 생략")
+    p.add_argument("--quarantine", metavar="PATH", help="지정 파일을 격리소로 이동")
+    p.add_argument("--quarantine-list", action="store_true", help="격리소 목록")
+    p.add_argument("--restore", metavar="ID", help="격리 항목 복원")
+    p.add_argument("--restore-to", metavar="PATH", help="--restore 대상 경로 지정")
+    p.add_argument("--delete", metavar="ID", help="격리 항목 영구 삭제")
+    p.add_argument("--remove-file", metavar="PATH", help="파일 영구 삭제 (제거)")
+    p.add_argument("--allow", metavar="PATH", help="제외(허용) 폴더/파일 추가")
+    p.add_argument("--unallow", metavar="PATH", help="제외(허용) 폴더/파일 제거")
+    p.add_argument("--allow-ext", metavar="EXT", help="제외 확장자 추가")
+    p.add_argument("--unallow-ext", metavar="EXT", help="제외 확장자 제거")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+
+    if args.version:
+        print(f"{APP_NAME} ({APP_NAME_EN}) {VERSION}")
+        return EXIT_OK
+
+    store = SignatureStore()
+    config = load_config()
+    q = Quarantine()
+
+    if args.update_defs:
+        return cli_update(args, store)
+    if args.status:
+        return cli_status(args, store, config, q)
+    if args.quarantine_list:
+        return cli_quarantine_list(args, q)
+    if args.quarantine:
+        return cli_quarantine_add(args, q, store)
+    if args.restore:
+        try:
+            res = q.restore(args.restore, args.restore_to)
+        except (QuarantineError, PermissionError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) if args.json else f"❌ 복원 실패: {exc}")
+            return EXIT_ERROR
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"↩ 복원 완료: {res['restored_to']}")
+        return EXIT_OK
+    if args.delete:
+        try:
+            res = q.delete(args.delete)
+        except QuarantineError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) if args.json else f"❌ 삭제 실패: {exc}")
+            return EXIT_ERROR
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"🗑 영구 삭제 완료: {res['deleted']}")
+        return EXIT_OK
+    if args.remove_file:
+        return cli_remove_file(args)
+    if args.allow or args.allow_ext:
+        return cli_allow(args, config)
+    if args.unallow or args.unallow_ext:
+        return cli_unallow(args, config)
+    if args.quick or args.full or args.system_scan or args.scan:
+        if args.no_report:
+            # 자동 리포트만 끈다 (설정 파일은 건드리지 않음)
+            config = dict(config)
+            config["auto_sample_submission"] = False
+        return cli_scan(args, store, config)
+
+    if args.gui or not (args.quick or args.full or args.scan):
+        return run_gui(store)
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

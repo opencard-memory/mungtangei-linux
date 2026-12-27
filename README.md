@@ -12,7 +12,7 @@ Debian Stable + XFCE4 기반 커스텀 라이브 ISO 빌드 스크립트 모음�
   한글 입력기(fcitx5), 자동 로그인, 알림 훅, OOBE 연동, 로케일·시간대 적용 헬퍼(`mungtaengi-set-locale`, `mungtaengi-set-region`)
 - `assets/logo.txt`: `fastfetch`용 ASCII 로고
 - `assets/mungtaengi-oobe.py`: 초기 설정 마법사(BGM/지역/언어 → 시간대·로케일 반영)
-- `assets/apt/`: 뭉탱이 APT 저장소 오버레이 — GPG 공개키(`mungtaengi-archive-keyring.gpg`), DEB822 소스(`mungtaengi.sources`), **뭉탱이 업데이터** GUI(`mungtaengi-updater`, Tkinter)
+- `assets/apt/`: 뭉탱이 APT 저장소 오버레이 — GPG 공개키(`mungtaengi-archive-keyring.gpg`), DEB822 소스(`mungtaengi.sources`), **뭉탱이 업데이터** GUI(`mungtaengi-updater`, Tkinter), **뭉탱이 Defender** 보안 센터(`mungtaengi-defender`) + **mungtaengi-uac** (사용자 계정 컨트롤) + 클로버 방패 아이콘(`mungtaengi-defender.svg`)
 - `packaging/`: APT 저장소용 `.deb` 빌드(`build-debs.sh`), 인덱스·서명 퍼블리시(`publish.sh`), 한 줄 설치 스크립트(`install.sh`), 랜딩 페이지(`../web/`), 서버 설정(`server/`)
 - `assets/` 미디어 에셋(저장소에 포함 — 바로 빌드 가능):
   - `boot-splash.png`(GRUB 배경), `wallpaper.png`·`lightdm-greeting.png`·`face.png`(데스크톱·로그인 화면)
@@ -71,14 +71,15 @@ sudo sh -c "$(curl -fsSL https://apt.opencard.uk/install.sh)"
 # 수동 연결
 sudo curl -fsSL https://apt.opencard.uk/mungtaengi-archive-keyring.gpg -o /usr/share/keyrings/mungtaengi-archive-keyring.gpg
 sudo curl -fsSL https://apt.opencard.uk/mungtaengi.sources -o /etc/apt/sources.list.d/mungtaengi.sources
-sudo apt update && sudo apt install mungtaengi-updater
+sudo apt update && sudo apt install mungtaengi-updater mungtaengi-defender
 ```
 
 | 패키지 | 버전 | 설명 |
 |---|---|---|
 | `mungtaengi-archive-keyring` | 2026.12.27 | 저장소 GPG 공개키(`/usr/share/keyrings/mungtaengi-archive-keyring.gpg`)와 DEB822 소스(`/etc/apt/sources.list.d/mungtaengi.sources`, `Signed-By` 지정) |
-| `mungtaengi-release` | 1.1 | 뭉탱이 리눅스 1.0 (Yuringesung) 버전 메타 패키지 (`/etc/mungtaengi-release`) |
-| `mungtaengi-updater` | 1.0.1 | 케인 밈 컨셉 업데이트 GUI — `apt.opencard.uk` 변경사항 확인, `pkexec` 로 `apt-get update && apt-get upgrade` 실행·진행 로그, 앱 메뉴 **시스템 > 뭉탱이 업데이터** (`mungtaengi-updater --check` 로 터미널 확인) |
+| `mungtaengi-release` | 1.3 | 뭉탱이 리눅스 1.0 (Yuringesung) 버전 메타 패키지 (`/etc/mungtaengi-release`) — 키링·업데이터·Defender·Wine·OBS Studio 의존 |
+| `mungtaengi-updater` | 1.0.3 | 케인 밈 컨셉 업데이트 GUI — `apt.opencard.uk` 변경사항 확인, 자동 시작·1시간 주기 백그라운드 확인, `pkexec` 실행·진행 로그, 앱 메뉴 **시스템 > 뭉탱이 업데이터** (`mungtaengi-updater --check` 로 터미널 확인) |
+| `mungtaengi-defender` | 1.0.0 | Windows 보안 스타일 **뭉탱이 Defender 보안 센터**(빠른/전체/폴더/파일/시스템 검사 · 정의 업데이트 `defender.opencard.uk` · 클라우드 해시 평판 조회 · EICAR 테스트 · 실시간 감시 · 격리소 · 제외 · 경고 배너/팝업 · 클로버+방패 아이콘) + **mungtaengi-uac** (Windows 사용자 계정 컨트롤 스타일 동의 창 · `--cmd/--confirm/--askpass` · `/etc/profile.d/mungtaengi-uac.sh` 로 데스크톱 터미널 일반 `sudo <명령>` 에 UAC 창) |
 
 - 서명 키: `Mungtaengi Linux Archive Signing Key <apt@opencard.uk>` (RSA 4096, 지문 `18F1 D785 9B5F 2D32 7604 5394 AC11 CBFA 4850 40E0`)
 - 구조: `pool/main/m/<패키지>/<패키지>_<버전>_all.deb` · `dists/stable/{InRelease,Release,Release.gpg}` · `dists/stable/main/binary-{amd64,all}/{Packages,Packages.gz,Release}`
@@ -151,6 +152,22 @@ sudo apt update && sudo apt install mungtaengi-updater
 - OOBE 언어 선택이 안내 문구만 바꾸고 시스템 로케일은 그대로이던 문제 → `mungtaengi-set-locale` 헬퍼로 `/etc/default/locale`·`~/.xprofile`·`~/.config/environment.d`에 실제 적용, `locale.gen`에 `ko_KR.UTF-8`·`en_US.UTF-8`·`ja_JP.UTF-8` 생성
 - OOBE 시간대·로케일 적용이 실패해도 완료 마커를 먼저 저장하던 문제 → 두 헬퍼의 반환 코드를 확인하고, 실패하면 완료 마커를 남기지 않고 오류 안내(다음 로그인 때 재시도)
 - 미디어 에셋을 저장소에 모두 포함(에셋 포함 바로 빌드 가능) + GitHub Actions ISO 빌드 워크플로우 추가
+
+## v0.2.2-beta 변경 사항 (이번 ISO)
+- 🛡 **뭉탱이 Defender 1.0.0 기본 탑재**: Windows 보안(Windows Defender) 스타일 보안 센터 GUI + CLI(`mungtaengi-defender`)
+  - 홈: **조치가 필요하지 않습니다** / **조치 필요** 상태 카드 · 마지막 검사 · 검사 파일 수 · 정의 버전
+  - 검사: 빠른 검사(`~/Downloads`·`~/Desktop`·`/tmp`·`~/.local/bin`) · 전체 검사 · 폴더/파일 지정 · 시스템 영역 검사(관리자, UAC)
+  - 정의 업데이트: `https://defender.opencard.uk/api/v1/signatures` (EICAR 표준 테스트 · 오픈소스 악성 해시 피드 — 매일 04:00 KST 자동 동기화)
+  - 보호 기능: 실시간 감시 · 클라우드 기반 보호(해시 평판 조회) · 자동 샘플 제출(해시·위협명만) · 제외(폴더/확장자)
+  - 위협 발견 시 빨간 배너 + 경고 팝업: **격리** · **제거** · **디바이스에서 허용** · 격리소(zlib 압축 격리 · 복원 · 영구 삭제)
+  - 앱 아이콘: 케인 밈 **클로버 + 보안 방패** SVG(`Icon=mungtaengi-defender`) · 바탕화면 바로가기·앱 메뉴 **시스템 > 뭉탱이 Defender**
+- 🔐 **mungtaengi-uac (Windows 사용자 계정 컨트롤 스타일)**: 파란 방패 배너 "사용자 계정 컨트롤 — 이 앱이 디바이스를 변경할 수 있도록 허용하시겠어요?" + 앱 이름·게시자·명령줄 + [예]/[아니요] · `--askpass` 비밀번호 입력란
+  - 데스크톱 터미널의 일반 `sudo <명령>` 마다 UAC 창(`/etc/profile.d/mungtaengi-uac.sh` · `/etc/bash.bashrc` 연결)
+  - `sudo -n`·`-S`·`-l`·`-v`·`-k`·`-K`·`-h`·`-V`·`--help`·`--version` 등 비대화형·조회 호출과 SSH·비GUI TTY 는 그대로 통과
+  - 뭉탱이 Defender 의 시스템 영역 검사·관리자 격리도 이 창을 거칩니다
+- ⌨ **XFCE 윈도우 스타일 단축키·시작 메뉴·휴지통 아이콘·사운드 테마·OOBE 튜토리얼** 반영
+- 🍷 **Wine · OBS Studio 기본 탑재**(`mungtaengi-release 1.3`) · **뭉탱이 업데이터 1.0.3**(로그인 자동 시작 · 1시간 주기 백그라운드 확인 · `--with-new-pkgs`)
+- APT 저장소: `mungtaengi-defender 1.0.0` · `mungtaengi-release 1.3` · `mungtaengi-updater 1.0.3` 게시(`https://apt.opencard.uk`)
 
 ## v0.2.2 수정 내역
 - OOBE 언어 라디오 버튼에 코드(`ko`, `en` 등)만 보이고 선택해도 반응이 없던 문제

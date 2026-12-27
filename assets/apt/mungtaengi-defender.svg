@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mungtaengi Defender — 클로버 보안 방패">
+  <title>Mungtaengi Defender — 클로버 보안 방패</title>
+  <defs>
+    <linearGradient id="cloverLeaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#74d95e"/>
+      <stop offset="1" stop-color="#2c8a35"/>
+    </linearGradient>
+    <linearGradient id="defShield" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b88d8"/>
+      <stop offset="1" stop-color="#0b4f8a"/>
+    </linearGradient>
+  </defs>
+  <!-- 클로버 줄기 -->
+  <path d="M32 36 C33 44 31 51 26 56" fill="none" stroke="#2c8a35" stroke-width="3.2" stroke-linecap="round"/>
+  <!-- 네 잎 클로버 (케인 밈 클로버) -->
+  <g fill="url(#cloverLeaf)" stroke="#1f6b28" stroke-width="1.2" stroke-linejoin="round">
+    <path d="M32 32 C24 26 17 18 23 10 C26 6 30 8 32 14 C34 8 38 6 41 10 C47 18 40 26 32 32 Z"/>
+    <path d="M32 32 C24 26 17 18 23 10 C26 6 30 8 32 14 C34 8 38 6 41 10 C47 18 40 26 32 32 Z" transform="rotate(90 32 32)"/>
+    <path d="M32 32 C24 26 17 18 23 10 C26 6 30 8 32 14 C34 8 38 6 41 10 C47 18 40 26 32 32 Z" transform="rotate(180 32 32)"/>
+    <path d="M32 32 C24 26 17 18 23 10 C26 6 30 8 32 14 C34 8 38 6 41 10 C47 18 40 26 32 32 Z" transform="rotate(270 32 32)"/>
+  </g>
+  <circle cx="32" cy="32" r="3" fill="#1f6b28"/>
+  <!-- 클로버 위에 얹은 보안 방패 -->
+  <g transform="translate(34 30)">
+    <path d="M14 0 L28 5 V15 C28 23.5 22.5 29 14 32 C5.5 29 0 23.5 0 15 V5 Z" fill="url(#defShield)" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M8 15.5 L12.5 20 L20.5 11.5" fill="none" stroke="#c9f7b0" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
