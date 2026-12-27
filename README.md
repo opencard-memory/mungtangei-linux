@@ -60,6 +60,8 @@ URI는 `https://security.debian.org/debian-security`로 되돌릴 수 있습니�
 
 ## APT 저장소 (apt.opencard.uk)
 
+> 📦 **APT 저장소 관리(랜딩 페이지·패키지 빌드·`publish.sh`·GitHub Actions 자동 배포)는 [opencard-memory/mungtaengi-apt](https://github.com/opencard-memory/mungtaengi-apt) 에서 합니다.** 이 저장소의 `packaging/`·`web/`·`assets/apt/` 는 ISO 빌드 오버레이용 사본입니다.
+
 뭉탱이 리눅스 공식 Debian APT 저장소: **https://apt.opencard.uk** (Oracle `dc01` 의 `/srv/mungtaengi-apt/`, Cloudflare Tunnel 뒤 nginx)
 
 ```bash
@@ -75,8 +77,8 @@ sudo apt update && sudo apt install mungtaengi-updater
 | 패키지 | 버전 | 설명 |
 |---|---|---|
 | `mungtaengi-archive-keyring` | 2026.12.27 | 저장소 GPG 공개키(`/usr/share/keyrings/mungtaengi-archive-keyring.gpg`)와 DEB822 소스(`/etc/apt/sources.list.d/mungtaengi.sources`, `Signed-By` 지정) |
-| `mungtaengi-release` | 1.0 | 뭉탱이 리눅스 1.0 (Yuringesung) 버전 메타 패키지 (`/etc/mungtaengi-release`) |
-| `mungtaengi-updater` | 1.0.0 | 케인 밈 컨셉 업데이트 GUI — `apt.opencard.uk` 변경사항 확인, `pkexec` 로 `apt-get update && apt-get upgrade` 실행·진행 로그, 앱 메뉴 **시스템 > 뭉탱이 업데이터** (`mungtaengi-updater --check` 로 터미널 확인) |
+| `mungtaengi-release` | 1.1 | 뭉탱이 리눅스 1.0 (Yuringesung) 버전 메타 패키지 (`/etc/mungtaengi-release`) |
+| `mungtaengi-updater` | 1.0.1 | 케인 밈 컨셉 업데이트 GUI — `apt.opencard.uk` 변경사항 확인, `pkexec` 로 `apt-get update && apt-get upgrade` 실행·진행 로그, 앱 메뉴 **시스템 > 뭉탱이 업데이터** (`mungtaengi-updater --check` 로 터미널 확인) |
 
 - 서명 키: `Mungtaengi Linux Archive Signing Key <apt@opencard.uk>` (RSA 4096, 지문 `18F1 D785 9B5F 2D32 7604 5394 AC11 CBFA 4850 40E0`)
 - 구조: `pool/main/m/<패키지>/<패키지>_<버전>_all.deb` · `dists/stable/{InRelease,Release,Release.gpg}` · `dists/stable/main/binary-{amd64,all}/{Packages,Packages.gz,Release}`
