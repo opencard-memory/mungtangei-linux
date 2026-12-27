@@ -34,6 +34,9 @@ apt-get install -y --no-install-recommends \
     lightdm \
     lightdm-gtk-greeter \
     dbus-x11 \
+    pkexec \
+    polkitd \
+    mate-polkit \
     pipewire-audio \
     wireplumber \
     pavucontrol \
@@ -41,6 +44,8 @@ apt-get install -y --no-install-recommends \
     libcanberra-gtk3-module \
     libcanberra-pulse \
     libnotify-bin \
+    elementary-xfce-icon-theme \
+    librsvg2-common \
     gnome-themes-extra \
     network-manager-gnome \
     firefox-esr \
@@ -62,6 +67,19 @@ apt-get install -y --no-install-recommends \
     fcitx5-config-qt \
     sox \
     libsox-fmt-all
+
+echo "[*] Firefox 아이콘 별칭(firefox.png) 준비 (패널 트레이·런처 아이콘 누락 방지)"
+# firefox-esr 패키지는 hicolor 에 firefox-esr.png 만 두는데, Firefox 의 StatusNotifier(트레이) 아이콘 이름은 firefox 다.
+for sz in 16x16 22x22 24x24 32x32 48x48 64x64 128x128; do
+    src="/usr/share/icons/hicolor/${sz}/apps/firefox-esr.png"
+    dst="/usr/share/icons/hicolor/${sz}/apps/firefox.png"
+    if [[ -f "$src" && ! -e "$dst" ]]; then
+        ln -sf firefox-esr.png "$dst"
+    fi
+done
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
 
 echo "[*] 로케일(한국어·영어·일본어) 및 타임존(Asia/Seoul) 설정"
 # OOBE에서 고를 수 있는 로케일을 모두 생성해 둔다 (ko_KR.UTF-8 / en_US.UTF-8 / ja_JP.UTF-8)
@@ -145,6 +163,47 @@ Layout=
 0=Default
 FCITX_PROFILE_EOF
 cp /home/kane/.config/fcitx5/profile /etc/skel/.config/fcitx5/profile
+
+echo "[*] XFCE polkit 인증 에이전트(mate-polkit) 자동 시작 보강"
+# Debian trixie 의 xfce4 는 GUI polkit 인증 에이전트를 기본으로 띄우지 않는다.
+#   · lxpolkit.desktop 은 NotShowIn=...;XFCE;... 라 XFCE 에서 안 뜬다
+#   · ukui-polkit 는 OnlyShowIn=UKUI;MATE 라 XFCE 에서 안 뜬다
+#   · mate-polkit 의 polkit-mate-authentication-agent-1.desktop 은 NotShowIn=GNOME;KDE; 라 XFCE 에서 뜬다
+# 패키지 자동시작이 어떤 이유로든 건너뛰어져도 확실히 뜨도록 보강 래퍼를 하나 더 둔다.
+# (pkexec·업데이터·설정 앱 등 모든 GUI 관리자 인증이 이 에이전트를 사용한다)
+cat << 'POLKIT_BIN_EOF' > /usr/local/bin/mungtaengi-polkit-agent
+#!/bin/sh
+# XFCE 세션에 polkit GUI 인증 에이전트가 떠 있는지 확인하고, 없으면 띄운다.
+AGENTS="polkit-mate-authentication-agent-1|polkit-gnome-authentication-agent-1|polkit-kde-authentication-agent-1|lxpolkit|xfce-polkit|polkit-ukui-authentication-agent-1|hyprpolkitagent"
+for _ in 1 2 3 4 5 6; do
+    if pgrep -f "$AGENTS" >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 0.5
+done
+for bin in \
+    /usr/libexec/polkit-mate-authentication-agent-1 \
+    /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1 \
+    /usr/lib/x86_64-linux-gnu/libexec/polkit-gnome-authentication-agent-1 \
+    /usr/bin/lxpolkit \
+    /usr/bin/xfce-polkit; do
+    if [ -x "$bin" ]; then
+        exec "$bin"
+    fi
+done
+exit 0
+POLKIT_BIN_EOF
+chmod +x /usr/local/bin/mungtaengi-polkit-agent
+cat << 'POLKIT_AUTO_EOF' > /etc/xdg/autostart/mungtaengi-polkit-agent.desktop
+[Desktop Entry]
+Type=Application
+Name=Mungtaengi Polkit Agent Guard
+Comment=XFCE 세션에서 polkit 관리자 인증 에이전트(polkit)가 항상 떠 있도록 보장
+Exec=/usr/local/bin/mungtaengi-polkit-agent
+Hidden=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+POLKIT_AUTO_EOF
 
 echo "[*] sudo 커스텀"
 cat << 'SUDO_EOF' > /etc/sudoers.d/mungtaengi
@@ -479,6 +538,8 @@ set_xprop() { # channel prop value type
 set_xprop xsettings /Net/SoundThemeName mungtaengi string
 set_xprop xsettings /Net/EnableEventSounds true bool
 set_xprop xsettings /Net/EnableInputFeedbackSounds true bool
+# 아이콘 테마: ISO 에 실제로 설치된 elementary-xfce 를 쓰도록 고정 (미설치 테마면 아이콘이 빈다)
+set_xprop xsettings /Net/IconThemeName elementary-xfce string
 
 # 2) XFCE 데스크톱 배경화면 (연결된 모니터 이름마다 적용)
 IMG=/usr/share/backgrounds/mungtaengi/wallpaper.png
@@ -497,6 +558,18 @@ if xfconf-query -c xfce4-panel -l 2>/dev/null | grep -q '^/panels/panel-1/'; the
     xfconf-query -c xfce4-panel -p /panels/panel-1/background-rgba \
         -n -t double -t double -t double -t double \
         -s 0.102 -s 0.078 -s 0.149 -s 0.85 >/dev/null 2>&1 || true
+fi
+
+# 3-2) 바탕화면 .desktop 런처를 XFCE에서 신뢰(실행 가능) 상태로 유지
+#      (실행 비트 + gio metadata::xfce-exe-checksum / metadata::trusted)
+if command -v gio >/dev/null 2>&1; then
+    for f in "$HOME"/Desktop/*.desktop; do
+        [[ -f "$f" ]] || continue
+        chmod +x "$f" 2>/dev/null || true
+        sum="$(sha256sum "$f" | awk '{print $1}')"
+        gio set -t string "$f" metadata::xfce-exe-checksum "$sum" >/dev/null 2>&1 || true
+        gio set -t string "$f" metadata::trusted true >/dev/null 2>&1 || true
+    done
 fi
 
 # 4) 로그인 인사 알림 (케인인님 한판 해요!)
@@ -535,7 +608,7 @@ if [[ -d /tmp/assets/sound-theme ]]; then
     cp -r /tmp/assets/sound-theme/. /usr/share/sounds/mungtaengi/
     XSET=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
     if [[ -f "$XSET" ]]; then
-        sed -i 's|name="SoundThemeName" type="string" value="default"|name="SoundThemeName" type="string" value="mungtaengi"|; s|name="EnableEventSounds" type="bool" value="false"|name="EnableEventSounds" type="bool" value="true"|; s|name="EnableInputFeedbackSounds" type="bool" value="false"|name="EnableInputFeedbackSounds" type="bool" value="true"|; s|name="ThemeName" type="string" value="Xfce"|name="ThemeName" type="string" value="Adwaita-dark"|; s|name="FontName" type="string" value="Sans 10"|name="FontName" type="string" value="Noto Sans CJK KR 10"|' "$XSET"
+        sed -i 's|name="SoundThemeName" type="string" value="default"|name="SoundThemeName" type="string" value="mungtaengi"|; s|name="EnableEventSounds" type="bool" value="false"|name="EnableEventSounds" type="bool" value="true"|; s|name="EnableInputFeedbackSounds" type="bool" value="false"|name="EnableInputFeedbackSounds" type="bool" value="true"|; s|name="ThemeName" type="string" value="Xfce"|name="ThemeName" type="string" value="Adwaita-dark"|; s|name="IconThemeName" type="string" value="[^"]*"|name="IconThemeName" type="string" value="elementary-xfce"|; s|name="FontName" type="string" value="Sans 10"|name="FontName" type="string" value="Noto Sans CJK KR 10"|' "$XSET"
     fi
     cat << 'GS_EOF' > /usr/share/glib-2.0/schemas/99_mungtaengi.gschema.override
 [org.gnome.desktop.sound]
@@ -803,7 +876,7 @@ DESK_EOF
 }
 
 make_webapp "joygonews"  "조이고뉴스"   "https://www.joygonews.com"    "internet-web-browser"
-make_webapp "joygonews2" "조이고뉴스 2" "https://www.joygonews.uk"     "news-feed"
+make_webapp "joygonews2" "조이고뉴스 2" "https://www.joygonews.uk"     "internet-news-reader"
 make_webapp "jegatv"     "JEGA TV"      "https://jegatv.joygonews.uk"  "video-display"
 
 chown -R kane:kane /home/kane/Desktop
@@ -819,8 +892,8 @@ if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mu
     fi
     install -m 644 /tmp/assets/apt/mungtaengi.sources /etc/apt/sources.list.d/mungtaengi.sources
 
-    # HTTPS 저장소 검증용 CA 번들 + pkexec 가 데스크톱에서 실제로 인증 창을 띄울 수 있게 polkitd + lxpolkit(인증 에이전트) 준비
-    apt-get install -y --no-install-recommends ca-certificates pkexec polkitd lxpolkit || true
+    # HTTPS 저장소 검증용 CA 번들 + pkexec 가 데스크톱에서 실제로 인증 창을 띄울 수 있게 polkitd + mate-polkit(인증 에이전트) 준비
+    apt-get install -y --no-install-recommends ca-certificates pkexec polkitd mate-polkit lxpolkit || true
     update-ca-certificates || true
 
     # 공식 저장소(apt.opencard.uk)에서 서명 검증을 거쳐 패키지로 설치 (성공하면 dpkg 등록됨)
@@ -842,6 +915,7 @@ if [[ -f /tmp/assets/apt/mungtaengi-archive-keyring.gpg && -f /tmp/assets/apt/mu
         [[ -f /tmp/assets/apt/apply-updates.sh ]] && install -D -m 755 /tmp/assets/apt/apply-updates.sh /usr/lib/mungtaengi-updater/apply-updates.sh
         [[ -f /tmp/assets/apt/mungtaengi-updater.desktop ]] && install -D -m 644 /tmp/assets/apt/mungtaengi-updater.desktop /usr/share/applications/mungtaengi-updater.desktop
         [[ -f /tmp/assets/apt/mungtaengi-updater.svg ]] && install -D -m 644 /tmp/assets/apt/mungtaengi-updater.svg /usr/share/icons/hicolor/scalable/apps/mungtaengi-updater.svg
+        [[ -f /tmp/assets/apt/uk.opencard.mungtaengi.updater.policy ]] && install -D -m 644 /tmp/assets/apt/uk.opencard.mungtaengi.updater.policy /usr/share/polkit-1/actions/uk.opencard.mungtaengi.updater.policy
     fi
 
     # 앱 메뉴: 시스템 > 뭉탱이 업데이터 (+ 바탕화면 바로가기)

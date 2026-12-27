@@ -152,6 +152,25 @@ sudo apt update && sudo apt install mungtaengi-updater
 - OOBE 시간대·로케일 적용이 실패해도 완료 마커를 먼저 저장하던 문제 → 두 헬퍼의 반환 코드를 확인하고, 실패하면 완료 마커를 남기지 않고 오류 안내(다음 로그인 때 재시도)
 - 미디어 에셋을 저장소에 모두 포함(에셋 포함 바로 빌드 가능) + GitHub Actions ISO 빌드 워크플로우 추가
 
+## v0.2.2 수정 내역
+- OOBE 언어 라디오 버튼에 코드(`ko`, `en` 등)만 보이고 선택해도 반응이 없던 문제
+  → `LANGUAGES` 언패킹 순서(`code, label, locale`)를 고쳐 사람이 읽는 이름을 표시하고
+  값에는 코드가 들어가도록 수정, `refresh_ui`·`apply_settings` 도 알 수 없는 값에
+  안전하게 폴백 + 오류는 `~/.config/mungtaengi-oobe-error.log` 에 기록
+- XFCE 세션에 polkit GUI 인증 에이전트가 없어 뭉탱이 업데이터 `pkexec` 가
+  `exit 127`(/dev/tty 폴백 실패)로 죽던 문제 → Debian trixie 표준 해법인
+  `mate-polkit` 설치(XFCE에서 자동 시작) + `mungtaengi-polkit-agent` 보강 래퍼와
+  autostart 등록 + `pkexec·polkitd` 명시 설치
+- 아이콘 누락: `xsettings.xml` 의 `IconThemeName=Tango`(미설치 테마)와
+  `librsvg2-common`(SVG 로더) 누락 → `elementary-xfce-icon-theme` + `librsvg2-common`
+  설치, `IconThemeName=elementary-xfce` 로 고정, 웹앱 아이콘을 실제 존재하는
+  이름(`internet-web-browser`, `internet-news-reader`, `video-display`)으로 교체,
+  Firefox 트레이 아이콘 별칭(`firefox.png`), 바탕화면 런처 실행 비트·trusted
+  메타데이터(`gio set metadata::xfce-exe-checksum`) 유지
+- 뭉탱이 업데이터 1.0.2 오버레이 반영: polkit policy
+  (`uk.opencard.mungtaengi.updater.policy`), polkit 에이전트 자동 감지·스폰,
+  실패 시 Tkinter 비밀번호 창 → `sudo -S` 폴백
+
 ## 주의사항
 - 미디어 에셋은 저장소에 포함되어 있어 clone 후 바로 빌드할 수 있습니다.
 - 빌드 산출물(`*.iso`, `mungtaengi-build/`, `*.part*`)과 백업/압축 파일(`*-backup*`, `*.tar.gz`)은 `.gitignore`로 저장소에 올리지 않습니다.

@@ -3,7 +3,9 @@
 """뭉탱이 업데이터 (Mungtaengi Updater) — 뭉탱이 리눅스 공식 업데이트 센터.
 
 apt.opencard.uk (뭉탱이 리눅스 APT 저장소)의 패키지 변경사항을 확인하고,
-pkexec 로 `apt-get update && apt-get upgrade` 를 실행하며 진행 로그를 보여 준다.
+pkexec(polkit 인증 에이전트 자동 준비)로 `apt-get update && apt-get upgrade` 를 실행하며
+진행 로그를 보여 준다. 인증 에이전트를 쓸 수 없는 환경에서는 Tkinter 비밀번호 창으로
+안전하게 입력받아 `sudo -S` 로 실행한다.
 
   mungtaengi-updater            GUI 실행
   mungtaengi-updater --check    터미널에서 변경사항만 확인 (GUI 없이)
@@ -18,11 +20,12 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.0.0"
+__version__ = "1.0.2"
 
 APP_NAME = "뭉탱이 업데이터"
 REPO_HOST = "apt.opencard.uk"
@@ -36,6 +39,43 @@ USER_AGENT = "mungtaengi-updater/{0} (Mungtaengi Linux)".format(__version__)
 
 KST = timezone(timedelta(hours=9))
 HTTP_TIMEOUT = 15
+
+# XFCE 세션에 polkit 인증 에이전트가 없어도 GUI에서 바로 업데이트할 수 있게:
+#  1) 실행 중인 에이전트 확인 → 없으면 설치된 에이전트를 세션에 직접 띄운다
+#  2) pkexec + polkit policy(uk.opencard.mungtaengi.updater.apply)
+#  3) pkexec 인증 에이전트를 못 찾으면 sudo -n → 비밀번호가 필요하면 Tkinter 창으로
+#     안전하게 입력받아 `sudo -S` 로 전달한다 (명령행 인자·로그에 비밀번호를 남기지 않음)
+POLKIT_POLICY_ACTION = "uk.opencard.mungtaengi.updater.apply"
+POLKIT_AGENT_BINARIES = (
+    "/usr/libexec/polkit-mate-authentication-agent-1",
+    "/usr/lib/mate-polkit/polkit-mate-authentication-agent-1",
+    "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1",
+    "/usr/lib/x86_64-linux-gnu/libexec/polkit-gnome-authentication-agent-1",
+    "/usr/lib/x86_64-linux-gnu/libexec/polkit-kde-authentication-agent-1",
+    "/usr/bin/lxpolkit",
+    "/usr/bin/xfce-polkit",
+    "/usr/bin/lxqt-policykit",
+    "/usr/bin/lxqt-policykit-agent",
+)
+POLKIT_AGENT_NAMES = (
+    "polkit-mate-authentication-agent-1",
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "lxpolkit",
+    "xfce-polkit",
+    "lxqt-policykit",
+    "hyprpolkitagent",
+)
+POLKIT_FAILURE_HINTS = (
+    "authentication agent",
+    "no authentication agent",
+    "error opening current controlling terminal",
+    "error getting authority",
+    "cannot find polkit",
+    "polkit daemon",
+    "not authorized",
+    "no such device or address",
+)
 
 # 뭉탱이 팔레트 (연보라 RVELO · 녹즙 · 장풍 시안 · 다크 퍼플)
 BG = "#1A1426"
@@ -141,6 +181,105 @@ def version_lt(a, b):
     return bool(a) and bool(b) and _dpkg_cmp(a, "lt", b)
 
 
+def _proc_agent_name():
+    """실행 중인 polkit GUI 인증 에이전트 프로세스 이름을 돌려준다 (없으면 None)."""
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return None
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/{0}/comm".format(pid), "r", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+        except OSError:
+            comm = ""
+        if comm:
+            for name in POLKIT_AGENT_NAMES:
+                # /proc/comm 은 15자에서 잘리므로(예: polkit-mate-aut) 접두 일치도 인정
+                if comm == name or (len(comm) >= 15 and name.startswith(comm)):
+                    return name
+        try:
+            with open("/proc/{0}/cmdline".format(pid), "rb") as f:
+                cmdline = f.read().decode("utf-8", "replace").replace("\x00", " ")
+        except OSError:
+            continue
+        for name in POLKIT_AGENT_NAMES:
+            if name in cmdline:
+                return name
+    return None
+
+
+def find_polkit_agent_binary():
+    """설치돼 있는 polkit GUI 인증 에이전트 실행 파일 경로를 찾는다."""
+    for path in POLKIT_AGENT_BINARIES:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    for name in ("lxpolkit", "xfce-polkit", "lxqt-policykit", "polkit-gnome-authentication-agent-1"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def ensure_polkit_agent(wait_seconds=2.5, log=None):
+    """polkit GUI 인증 에이전트가 없으면 세션에 띄운다. (사용 가능 여부, 이름/경로) 반환."""
+    name = _proc_agent_name()
+    if name:
+        return True, name
+    binary = find_polkit_agent_binary()
+    if not binary:
+        return False, None
+    try:
+        proc = subprocess.Popen(
+            [binary],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        return False, None
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False, None
+        name = _proc_agent_name()
+        if name:
+            if log:
+                log("[인증] polkit 인증 에이전트가 없어 새로 띄웠습니다: " + binary)
+            return True, binary
+        time.sleep(0.12)
+    if proc.poll() is None:
+        if log:
+            log("[인증] polkit 인증 에이전트를 띄웠습니다: " + binary)
+        return True, binary
+    return False, None
+
+
+def pkexec_was_cancelled(rc, output_text):
+    """사용자가 polkit 인증 창을 취소(=Request dismissed)한 경우."""
+    low = (output_text or "").lower()
+    return rc == 126 and ("dismiss" in low or "cancel" in low or "취소" in low)
+
+
+def pkexec_result_is_polkit_failure(rc, output_text):
+    """pkexec 실패가 인증 에이전트·정책 문제라서 sudo 폴백을 시도해야 하는지 판단."""
+    if pkexec_was_cancelled(rc, output_text):
+        return False
+    if rc in (126, 127):
+        return True
+    low = (output_text or "").lower()
+    return any(hint in low for hint in POLKIT_FAILURE_HINTS)
+
+
+def sudo_needs_password(output_text):
+    low = (output_text or "").lower()
+    return "password is required" in low or "a terminal is required" in low
+
+
 def installed_versions():
     """dpkg-query 로 설치된 패키지 {name: version} 를 읽는다."""
     out = subprocess.run(
@@ -238,6 +377,7 @@ def run_gui():
             self.changes = []
             self.repo_ok = False
             self.proc = None
+            self.pw_attempts = 0
 
             fams = set(tkfont.families(self))
             family = "DejaVu Sans"
@@ -449,7 +589,9 @@ def run_gui():
             self.footer_var = tk.StringVar(value="오늘도 정품 맞아~")
             ttk.Label(footer, textvariable=self.footer_var, style="Mung.TLabel").pack(side="left")
             ttk.Label(
-                footer, text="mungtaengi-updater " + __version__, style="MungMuted.TLabel"
+                footer,
+                text="mungtaengi-updater " + __version__ + " · opencard-memory/mungtaengi-apt",
+                style="MungMuted.TLabel",
             ).pack(side="right")
 
         # ---- 큐 / UI 갱신 (메인 스레드) ---------------------------------
@@ -477,6 +619,10 @@ def run_gui():
                 self._apply_check_fail(payload)
             elif kind == "done":
                 self._on_update_done(payload)
+            elif kind == "need_password":
+                self._prompt_sudo_password()
+            elif kind == "bad_password":
+                self._prompt_sudo_password("비밀번호가 맞지 않습니다. 다시 입력해 주십쇼!")
             elif kind == "busy":
                 self._set_busy(payload)
 
@@ -604,53 +750,46 @@ def run_gui():
                     return
 
         # ---- 업데이트 실행 ----------------------------------------------
+        def _helper_command(self):
+            if os.path.exists(HELPER):
+                return [HELPER]
+            return ["/bin/sh", "-c", "apt-get update && apt-get upgrade -y"]
+
         def start_update(self):
             if self.busy:
                 return
             go = messagebox.askyesno(
                 APP_NAME,
                 "한판 해요!\n\napt-get update && apt-get upgrade 를 실행할까요?\n"
-                "관리자 인증(pkexec) 창이 뜹니다.",
+                "관리자 인증 창(또는 비밀번호 입력 창)이 뜹니다.",
                 parent=self,
             )
             if not go:
                 self.footer_var.set("파악다했다! 아직 안 돌렸다 ㅋㅋ")
                 return
-            pkexec = shutil.which("pkexec")
-            if not pkexec:
-                messagebox.showwarning(
-                    APP_NAME,
-                    "pkexec(관리자 인증)를 찾을 수 없습니다.\n\n"
-                    "터미널에서 직접 실행해 주십쇼:\n"
-                    "  sudo apt-get update && sudo apt-get upgrade",
-                    parent=self,
-                )
-                return
-            if os.path.exists(HELPER):
-                cmd = [pkexec, HELPER]
-            else:
-                cmd = [pkexec, "/bin/sh", "-c", "apt-get update && apt-get upgrade -y"]
+            self.pw_attempts = 0
             self._clear_log()
             self.q.put(("busy", True))
             self.q.put(("status", ("● 업데이트 실행 중…", CYAN)))
             self.q.put(("footer", "마하 9 속도로 업데이트 중… 잠시만 기다려줍쇼!"))
-            self.q.put(("log", "$ " + " ".join(cmd)))
-            t = threading.Thread(target=self._update_worker, args=(cmd,), daemon=True)
+            self.q.put(("log", "[인증] 관리자 권한을 확인합니다…"))
+            self._launch_attempt("auto")
+
+        def _launch_attempt(self, mode, password=None):
+            cmd_helper = self._helper_command()
+            t = threading.Thread(
+                target=self._update_worker, args=(cmd_helper, mode, password), daemon=True
+            )
             t.start()
 
-        def _update_worker(self, cmd):
-            env = os.environ.copy()
-            env.update({
-                "DEBIAN_FRONTEND": "noninteractive",
-                "LC_ALL": "C.UTF-8",
-                "LANG": "C.UTF-8",
-                "PYTHONUNBUFFERED": "1",
-            })
+        def _run_streaming(self, cmd, env, stdin_data=None):
+            """프로세스를 실행하며 출력을 한 줄씩 로그로 보낸다. (종료코드, 출력줄목록) 반환."""
+            lines = []
             rc = 1
             try:
                 self.proc = subprocess.Popen(
                     cmd,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -658,18 +797,187 @@ def run_gui():
                     bufsize=1,
                     env=env,
                 )
+                if stdin_data is not None:
+                    try:
+                        self.proc.stdin.write(stdin_data + "\n")
+                        self.proc.stdin.flush()
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            self.proc.stdin.close()
+                        except OSError:
+                            pass
                 for line in self.proc.stdout:
-                    self.q.put(("log", line.rstrip("\n")))
+                    s = line.rstrip("\n")
+                    lines.append(s)
+                    self.q.put(("log", s))
                 rc = self.proc.wait()
             except Exception as exc:  # noqa: BLE001
                 self.q.put(("log", "[오류] 실행 실패: " + str(exc)))
                 rc = 1
             finally:
                 self.proc = None
-            self.q.put(("done", rc))
+            return rc, lines
+
+        def _update_worker(self, helper_cmd, mode="auto", password=None):
+            env = os.environ.copy()
+            env.update({
+                "DEBIAN_FRONTEND": "noninteractive",
+                "LC_ALL": "C.UTF-8",
+                "LANG": "C.UTF-8",
+                "PYTHONUNBUFFERED": "1",
+            })
+            sudo = shutil.which("sudo")
+            pkexec = shutil.which("pkexec")
+
+            if mode == "sudo_pw":
+                if not sudo:
+                    self.q.put(("log", "[오류] sudo를 찾을 수 없습니다."))
+                    self.q.put(("done", 127))
+                    return
+                self.q.put(("log", "$ sudo -S -- " + " ".join(helper_cmd)))
+                rc, _lines = self._run_streaming(
+                    [sudo, "-S", "-p", "", "--"] + helper_cmd, env, stdin_data=password
+                )
+                if rc == 0:
+                    self.q.put(("done", 0))
+                elif rc == 1:
+                    self.q.put(("bad_password", "wrong"))
+                else:
+                    self.q.put(("done", rc))
+                return
+
+            # mode == "auto": root → pkexec(polkit 에이전트 준비) → sudo -n → 비밀번호 입력
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                self.q.put(("log", "$ " + " ".join(helper_cmd)))
+                rc, _lines = self._run_streaming(helper_cmd, env)
+                self.q.put(("done", rc))
+                return
+
+            if pkexec:
+                def _agent_log(line):
+                    self.q.put(("log", line))
+
+                available, agent = ensure_polkit_agent(log=_agent_log)
+                if available:
+                    if not (agent and os.path.sep in str(agent)):
+                        self.q.put(("log", "[인증] polkit 인증 에이전트 확인됨: " + str(agent)))
+                    cmd = [pkexec] + helper_cmd
+                    self.q.put(("log", "$ " + " ".join(cmd)))
+                    rc, lines = self._run_streaming(cmd, env)
+                    if rc == 0:
+                        self.q.put(("done", 0))
+                        return
+                    text = "\n".join(lines)
+                    if pkexec_was_cancelled(rc, text):
+                        self.q.put(("done", 126))
+                        return
+                    if pkexec_result_is_polkit_failure(rc, text):
+                        self.q.put(("log", "[인증] pkexec 인증을 쓸 수 없습니다 (exit {0}). 비밀번호 방식으로 전환합니다.".format(rc)))
+                    else:
+                        self.q.put(("done", rc))
+                        return
+                else:
+                    self.q.put(("log", "[인증] polkit 인증 에이전트를 찾지 못했습니다. 비밀번호 방식으로 전환합니다."))
+
+            if sudo:
+                self.q.put(("log", "$ sudo -n -- " + " ".join(helper_cmd)))
+                rc, lines = self._run_streaming([sudo, "-n", "--"] + helper_cmd, env)
+                if rc == 0:
+                    self.q.put(("done", 0))
+                    return
+                text = "\n".join(lines)
+                if sudo_needs_password(text):
+                    self.q.put(("need_password", ""))
+                    return
+                self.q.put(("done", rc))
+                return
+
+            self.q.put(("log", "[오류] pkexec(관리자 인증)와 sudo를 모두 사용할 수 없습니다."))
+            self.q.put(("done", 127))
+
+        def _prompt_sudo_password(self, error=None):
+            if self.pw_attempts >= 3:
+                self._append_log("[오류] 비밀번호를 3번 잘못 입력해 관리자 인증을 중단했습니다.", "err")
+                self._on_update_done(126)
+                return
+            self.q.put(("status", ("● 관리자 비밀번호 입력 대기…", YELLOW)))
+            dlg = tk.Toplevel(self)
+            dlg.title(APP_NAME + " — 관리자 인증")
+            dlg.configure(bg=BG)
+            dlg.resizable(False, False)
+            dlg.transient(self)
+            result = {"pw": None}
+
+            body = ttk.Frame(dlg, style="Mung.TFrame", padding=(20, 16))
+            body.pack(fill="both", expand=True)
+            ttk.Label(body, text="관리자 인증이 필요합니다", style="MungTitle.TLabel").pack(anchor="w")
+            msg = (
+                "업데이트를 적용하려면 kane 계정의 비밀번호를 입력해 주십쇼.\n"
+                "라이브 부팅 기본 비밀번호는 kane 입니다.\n"
+                "(polkit 인증 창이 없는 환경에서도 sudo로 안전하게 실행됩니다)"
+            )
+            ttk.Label(body, text=msg, style="Mung.TLabel", justify="left").pack(anchor="w", pady=(6, 8))
+            if error:
+                tk.Label(body, text=error, bg=BG, fg=RED, font=(self.family, 10, "bold")).pack(
+                    anchor="w", pady=(0, 6)
+                )
+            pw_var = tk.StringVar(value="")
+            entry = tk.Entry(
+                body,
+                textvariable=pw_var,
+                show="●",
+                bg=BG_DARK,
+                fg=FG,
+                insertbackground=LILAC,
+                relief="flat",
+                font=(self.family, 12),
+                width=30,
+            )
+            entry.pack(anchor="w", ipady=5)
+            btns = ttk.Frame(body, style="Mung.TFrame")
+            btns.pack(fill="x", pady=(14, 0))
+
+            def submit(_event=None):
+                result["pw"] = pw_var.get()
+                dlg.destroy()
+
+            def cancel(_event=None):
+                result["pw"] = None
+                dlg.destroy()
+
+            ttk.Button(btns, text="확인", style="MungAccent.TButton", command=submit).pack(side="right")
+            ttk.Button(btns, text="취소", style="Mung.TButton", command=cancel).pack(
+                side="right", padx=(0, 8)
+            )
+            entry.bind("<Return>", submit)
+            dlg.bind("<Escape>", cancel)
+            dlg.protocol("WM_DELETE_WINDOW", cancel)
+            dlg.update_idletasks()
+            w, h = dlg.winfo_width(), dlg.winfo_height()
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+            y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
+            dlg.geometry("+{0}+{1}".format(x, y))
+            dlg.grab_set()
+            entry.focus_set()
+            dlg.wait_window()
+
+            pw = result["pw"]
+            if pw is None or pw == "":
+                self.q.put(("status", ("● 인증 취소 · 빨개맨", RED)))
+                self.q.put(("done", 126))
+                return
+            self.pw_attempts += 1
+            self.q.put(("status", ("● 업데이트 실행 중…", CYAN)))
+            self.q.put(("footer", "마하 9 속도로 업데이트 중… 잠시만 기다려줍쇼!"))
+            self._launch_attempt("sudo_pw", pw)
 
         def _on_update_done(self, rc):
+            # 작업이 끝나면(성공·취소·실패 모두) 버튼과 진행바를 먼저 풀어 준다
+            self._set_busy(False)
             if rc == 0:
+                self.pw_attempts = 0
                 self._append_log("─" * 48, "cmd")
                 self._append_log(random.choice(MEMES_DONE), "ok")
                 self.q.put(("status", ("● 업데이트 완료 · 오옹 나이스!", GREEN)))
@@ -680,13 +988,23 @@ def run_gui():
                     parent=self,
                 )
                 self.after(400, self.start_check)
-            elif rc in (126, 127):
-                self._append_log("[오류] 관리자 인증이 취소되었거나 인증 에이전트(polkit)를 찾지 못했습니다. (exit {0})".format(rc), "err")
+            elif rc == 126:
+                self._append_log("[인증] 관리자 인증이 취소되었습니다. 업데이트를 적용하지 않았습니다.", "err")
                 self.q.put(("status", ("● 인증 취소 · 빨개맨", RED)))
                 self.q.put(("footer", "어어 어! 인증이 취소됐다… 다시 해줍쇼."))
                 messagebox.showwarning(
                     APP_NAME,
-                    "관리자 인증이 취소되었거나 인증 에이전트(polkit)를 찾지 못했습니다.\n\n"
+                    "관리자 인증이 취소되었습니다.\n\n업데이트를 적용하지 않았습니다.\n"
+                    "다시 '업데이트 실행'을 누르면 인증을 다시 시도합니다.",
+                    parent=self,
+                )
+            elif rc == 127:
+                self._append_log("[오류] 관리자 권한을 얻지 못했습니다. (exit 127)", "err")
+                self.q.put(("status", ("● 관리자 권한 실패 · 빨개맨", RED)))
+                self.q.put(("footer", "어어 어! 관리자 권한을 못 얻었다… 터미널로 해줍쇼."))
+                messagebox.showwarning(
+                    APP_NAME,
+                    "관리자 권한을 얻지 못했습니다.\n\n"
                     "터미널에서 직접 실행해 주십쇼:\n"
                     "  sudo apt-get update && sudo apt-get upgrade",
                     parent=self,
